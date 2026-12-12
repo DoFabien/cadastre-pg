@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "cadastre-pg"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "edigeo"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bzip2",
  "criterion",
