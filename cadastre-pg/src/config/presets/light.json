@@ -1,29 +1,27 @@
 {
-  "PARCELLE_id": {
-    "table": "edi_parcelles",
-    "hash_geom": true,
+  "COMMUNE_id": {
+    "table": "edi_communes",
     "fields": [
-      { "source": "IDU", "target": "id" },
-      { "source": "TEX", "target": "numero" },
-      { "source": "IDU_COMMUNE", "target": "commune_id" },
-      { "source": "IDU_SECTION", "target": "section_id" }
+      { "source": "TEX2", "target": "nom" }
     ]
   },
   "SECTION_id": {
     "table": "edi_sections",
-    "hash_geom": true,
     "fields": [
-      { "source": "IDU", "target": "id" },
+      { "source": "PREFIXE", "target": "prefixe" },
+      { "source": "SECTION", "target": "section" },
       { "source": "TEX", "target": "code" },
-      { "source": "IDU_COMMUNE", "target": "commune_id" }
+      { "source": "IDU_COMMUNE", "target": "commune_id", "prefix_dep": true }
     ]
   },
-  "COMMUNE_id": {
-    "table": "edi_communes",
-    "hash_geom": true,
+  "PARCELLE_id": {
+    "table": "edi_parcelles",
     "fields": [
-      { "source": "IDU", "target": "id" },
-      { "source": "TEX", "target": "nom" }
+      { "source": "PREFIXE", "target": "prefixe" },
+      { "source": "SECTION", "target": "section" },
+      { "source": "TEX", "target": "numero" },
+      { "source": "IDU_COMMUNE", "target": "commune_id", "prefix_dep": true },
+      { "source": "IDU_SECTION", "target": "section_id", "prefix_dep": true }
     ]
   }
 }

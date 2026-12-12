@@ -1,10 +1,10 @@
 {
   "BATIMENT_id": {
     "table": "edi_batiments",
-    "hash_geom": false,
     "fields": [
-      { "source": "IDU", "target": "id" },
-      { "source": "IDU_PARCELLE", "target": "parcelle_id" }
+      { "source": "DUR", "target": "dur", "data_type": "integer" },
+      { "source": "IDU_COMMUNE", "target": "commune_id", "prefix_dep": true },
+      { "source": "IDU_PARCELLES", "target": "parcelle_ids", "prefix_dep": true }
     ]
   }
 }

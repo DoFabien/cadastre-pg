@@ -1,32 +1,19 @@
-//! # cadastre-pg
+//! Import du cadastre EDIGEO (PCI vecteur de la DGFiP) vers PostGIS, avec
+//! historique des versions, et export GeoJSON.
 //!
-//! Export de données cadastrales EDIGEO vers PostGIS ou GeoJSON avec versioning temporel.
-//!
-//! ## Features
-//!
-//! - Export vers PostgreSQL/PostGIS avec pool de connexions
-//! - Versioning temporel (valid_from/valid_to)
-//! - Export GeoJSON standalone
-//! - Reprojection légère en Rust pur (sans dépendances externes)
-//! - CLI simple
-//!
-//! ## Usage CLI
-//!
-//! ```bash
-//! # Export EDIGEO vers PostGIS (défaut)
-//! cadastre-pg -p ./data.tar.bz2 -d 2024-01
-//!
-//! # Export vers GeoJSON (sans base de données)
-//! cadastre-pg to-geojson -p ./data.tar.bz2 -o ./geojson/
-//! ```
+//! - [`import`] : import d'un millésime dans PostGIS ;
+//! - [`geojson`] : export GeoJSON sans base de données ;
+//! - [`config`] : choix des tables et des colonnes ;
+//! - [`reproject`] : reprojection en Rust pur des systèmes français.
 
+#![warn(missing_docs)]
+
+pub mod cli;
 pub mod config;
-pub mod export;
-pub mod reproject_lite;
-pub mod report;
-pub mod versioning;
-
-pub use config::Config;
-pub use export::pool::{create_pool, DatabaseConfig};
-pub use reproject_lite::{ReprojectorLite, SmartReprojector};
-pub use report::{ImportReport, ImportStatus};
+pub mod date;
+pub mod db;
+pub mod geojson;
+pub mod import;
+pub mod record;
+pub mod reproject;
+pub mod wkb;

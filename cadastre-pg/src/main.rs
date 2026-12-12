@@ -1,99 +1,24 @@
-//! Point d'entrée CLI pour cadastre-pg
+//! Point d'entrée de la ligne de commande `cadastre-pg`
 
-use anyhow::Result;
-use clap::Parser;
-use tracing::{info, Level};
-use tracing_subscriber::{fmt, EnvFilter};
+use std::io::IsTerminal;
+use std::process::ExitCode;
 
-// Charger .env au démarrage
+use cadastre_pg::cli::Cli;
+use tracing::Level;
+use tracing_subscriber::EnvFilter;
+
+/// Charge un éventuel fichier `.env` (répertoire courant ou parent, sinon
+/// répertoire de l'exécutable)
 fn load_env() {
-    // Chercher .env dans le répertoire courant ou parent
     if dotenvy::dotenv().is_err() {
-        // Essayer depuis le répertoire du binaire
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let _ = dotenvy::from_path(dir.join(".env"));
-            }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(|p| p.parent())
+        {
+            let _ = dotenvy::from_path(dir.join(".env"));
         }
     }
-}
-
-mod cli;
-mod config;
-mod export;
-mod reproject_lite;
-mod versioning;
-
-use cli::{Commands, PostgisArgs};
-
-/// Exporter les données cadastrales EDIGEO vers PostGIS ou GeoJSON
-#[derive(Parser)]
-#[command(name = "cadastre-pg")]
-#[command(author, version)]
-#[command(about = "Exporter les données cadastrales EDIGEO vers PostGIS (défaut) ou GeoJSON")]
-#[command(long_about = "Outil performant pour exporter le cadastre EDIGEO vers PostGIS avec versioning temporel.\n\nPar défaut, exporte vers PostGIS. Utilisez 'to-geojson' pour exporter en GeoJSON.")]
-#[command(args_conflicts_with_subcommands = true)]
-struct Cli {
-    /// Augmenter la verbosité (-v, -vv, -vvv)
-    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
-    verbose: u8,
-
-    /// Mode silencieux
-    #[arg(short, long, global = true)]
-    quiet: bool,
-
-    /// Sous-commande (défaut: export vers PostGIS)
-    #[command(subcommand)]
-    command: Option<Commands>,
-
-    /// Arguments pour l'export PostGIS (commande par défaut)
-    #[command(flatten)]
-    postgis: Option<PostgisArgs>,
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Charger .env avant tout
-    load_env();
-
-    let cli = Cli::parse();
-
-    // Configurer le logging
-    init_logging(cli.verbose, cli.quiet);
-
-    match cli.command {
-        Some(Commands::ToGeojson { path, output, srid }) => {
-            info!(path = %path.display(), output = %output.display(), srid = ?srid, "Export vers GeoJSON");
-            cli::cmd_export(&path, &output, srid).await?;
-        }
-        None => {
-            // Commande par défaut: PostGIS
-            let args = cli.postgis.expect("Arguments PostGIS requis (--path et --date)");
-            info!(path = %args.path.display(), date = %args.date, "Export vers PostGIS");
-            cli::cmd_import(
-                &args.path,
-                &args.date,
-                &args.schema,
-                &args.config,
-                args.drop_schema,
-                args.drop_table,
-                args.skip_indexes,
-                args.srid,
-                args.precision,
-                args.dep,
-                args.host,
-                args.database,
-                args.user,
-                args.password,
-                args.port,
-                args.ssl,
-                args.jobs,
-            )
-            .await?;
-        }
-    }
-
-    Ok(())
 }
 
 fn init_logging(verbose: u8, quiet: bool) {
@@ -101,15 +26,30 @@ fn init_logging(verbose: u8, quiet: bool) {
         (true, _) => Level::WARN,
         (_, 0) => Level::INFO,
         (_, 1) => Level::DEBUG,
-        (_, _) => Level::TRACE,
+        _ => Level::TRACE,
     };
-
-    let filter = EnvFilter::from_default_env().add_directive(level.into());
-
-    fmt()
+    // Le niveau demandé vaut pour cadastre-pg ; les bibliothèques restent discrètes
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("warn,cadastre_pg={level},edigeo={level}")));
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(true)
-        .with_file(false)
-        .with_line_number(false)
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
         .init();
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    load_env();
+    let cli = Cli::from_command_line();
+    init_logging(cli.verbose, cli.quiet);
+
+    match cli.run().await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Erreur : {error:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

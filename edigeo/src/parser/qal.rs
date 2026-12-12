@@ -1,71 +1,51 @@
-//! Parser pour les fichiers QAL (qualité)
+//! Parser pour les fichiers QAL (qualité / actualité des objets)
 
 use std::collections::HashMap;
 
 use crate::types::Quality;
-use crate::EdigeoError;
 
-/// Parse un fichier QAL pour extraire les informations de qualité
-pub fn parse(data: &[u8]) -> Result<HashMap<String, Quality>, EdigeoError> {
-    if data.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let content = String::from_utf8_lossy(data);
+/// Parse un fichier QAL décodé : identifiant du bloc `QUP` → informations
+pub fn parse(content: &str) -> HashMap<String, Quality> {
     let mut qualities = HashMap::new();
 
-    // Splitter par blocs RTYSA03:QUP
-    let blocks: Vec<&str> = content.split("RTYSA03:").collect();
-
-    for block in blocks.iter().skip(1) {
-        // Vérifier que c'est un bloc QUP (actualité)
-        if !block.starts_with("QUP") {
+    for block in content.split("RTYSA03:").skip(1) {
+        let mut lines = block.lines();
+        if lines.next().map(str::trim) != Some("QUP") {
             continue;
         }
 
-        let lines: Vec<&str> = block.lines().collect();
-        if lines.len() < 2 {
-            continue;
-        }
-
-        // Extraire l'ID de l'objet (ligne 2: RIDSA:xxx)
-        let id = lines
-            .get(1)
-            .and_then(|line| line.split(':').nth(1))
-            .map(|s| s.trim().to_string());
-
-        let Some(object_id) = id else {
-            continue;
-        };
-
+        let mut id = None;
         let mut quality = Quality::default();
 
-        for line in &lines[2..] {
-            if line.is_empty() {
+        for line in lines {
+            let Some((key, value)) = line.split_once(':') else {
                 continue;
-            }
-
-            let parts: Vec<&str> = line.splitn(2, ':').collect();
-            if parts.len() != 2 {
-                continue;
-            }
-
-            let (key, value) = (parts[0], parts[1].trim());
-
-            // Parser les différents champs
-            if key.starts_with("ODA") {
-                quality.create_date = Some(value.to_string());
-            } else if key.starts_with("UDA") {
-                quality.update_date = Some(value.to_string());
-            } else if key.starts_with("UTY") {
-                quality.update_type = Some(value.to_string());
+            };
+            let value = value.trim();
+            let field = match key.get(..3) {
+                Some("RID") => {
+                    id = Some(value.to_string());
+                    continue;
+                }
+                Some("ODA") => &mut quality.create_date,
+                Some("UDA") => &mut quality.update_date,
+                Some("UTY") => &mut quality.update_type,
+                Some("ULO") => &mut quality.update_perennity,
+                Some("RAT") => &mut quality.change_rate,
+                Some("EDA") => &mut quality.end_date,
+                _ => continue,
+            };
+            if !value.is_empty() {
+                *field = Some(value.to_string());
             }
         }
 
-        qualities.insert(object_id, quality);
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            qualities.insert(id, quality);
+        }
     }
 
-    Ok(qualities)
+    qualities
 }
 
 #[cfg(test)]
@@ -73,13 +53,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_qal() {
-        let data = b"RTYSA03:QUP\r\nRIDSA:Objet_123\r\nODASA:20260115\r\nUDASA:20260120\r\n";
-        let result = parse(data).unwrap();
+    fn parse_quality_block() {
+        let data = "RTYSA03:QUP\r\nRIDSA23:Actualite_Objet_1\r\n\r\nODASD08:20080814\r\nUTYSN01:1\r\nULOSN01:2\r\nUDASD08:20241113\r\nRATSR00:\r\nEDASD00:\r\nCOCSN01:1\r\n";
+        let result = parse(data);
+        let q = &result["Actualite_Objet_1"];
+        assert_eq!(q.create_date.as_deref(), Some("20080814"));
+        assert_eq!(q.update_date.as_deref(), Some("20241113"));
+        assert_eq!(q.update_type.as_deref(), Some("1"));
+        assert_eq!(q.update_perennity.as_deref(), Some("2"));
+        assert_eq!(q.change_rate, None);
+        assert_eq!(q.end_date, None);
+    }
 
-        assert!(result.contains_key("Objet_123"));
-        let quality = result.get("Objet_123").unwrap();
-        assert_eq!(quality.create_date.as_deref(), Some("20260115"));
-        assert_eq!(quality.update_date.as_deref(), Some("20260120"));
+    #[test]
+    fn other_blocks_are_ignored() {
+        assert!(parse("RTYSA03:QUA\r\nRIDSA03:X_1\r\n").is_empty());
+        assert!(parse("").is_empty());
     }
 }

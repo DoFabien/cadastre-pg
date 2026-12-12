@@ -1,1431 +1,667 @@
-//! Définition et implémentation des commandes CLI
-//!
-//! CLI simplifiée:
-//! - `import`: EDIGEO → PostGIS avec versioning
-//! - `export`: EDIGEO → GeoJSON (sans DB)
+//! Interface en ligne de commande
 
-use crate::reproject_lite::SmartReprojector;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use anyhow::{Context, Result};
-use bytes::BytesMut;
-use clap::Subcommand;
-use futures::stream;
-use futures::StreamExt;
-use geozero::wkt::WktWriter;
-use geozero::GeozeroGeometry;
-use rayon::prelude::*;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use tracing::{debug, warn};
 
-/// Sous-commande optionnelle (to-geojson uniquement, PostGIS est le défaut)
+use crate::config::Config;
+use crate::date::Date;
+use crate::db::{DbConfig, SslMode};
+use crate::geojson::{self, ExportOptions};
+use crate::import::{self, ImportOptions, ImportReport};
+use crate::reproject::Reprojector;
+
+/// Importer le cadastre EDIGEO dans PostGIS (avec historique) ou l'exporter en GeoJSON
+#[derive(Parser)]
+#[command(name = "cadastre-pg", author, version)]
+#[command(
+    long_about = "Importe le cadastre EDIGEO (PCI vecteur) dans PostGIS en conservant l'historique \
+                  des versions de chaque objet.\n\nSans sous-commande : import dans PostGIS. \
+                  « to-geojson » : export GeoJSON, sans base de données."
+)]
+#[command(subcommand_negates_reqs = true)]
+pub struct Cli {
+    /// Augmenter la verbosité (-v : détail des objets ignorés, -vv : traces)
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    pub verbose: u8,
+
+    /// Mode silencieux : seulement les avertissements et les erreurs
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    import: ImportArgs,
+}
+
 #[derive(Subcommand)]
-pub enum Commands {
-    /// Exporter EDIGEO vers GeoJSON (sans base de données)
+enum Command {
+    /// Exporter des archives EDIGEO en GeoJSON (sans base de données)
     ToGeojson {
-        /// Chemin vers l'archive EDIGEO (.tar.bz2) ou répertoire
+        /// Archive EDIGEO (.tar.bz2) ou répertoire
         #[arg(short, long)]
         path: PathBuf,
 
-        /// Répertoire de sortie pour les fichiers GeoJSON
+        /// Répertoire de sortie
         #[arg(short, long)]
         output: PathBuf,
 
-        /// SRID cible pour la reprojection (ex: 4326 pour WGS84)
+        /// SRID de sortie (défaut : celui de l'archive ; 4326 pour du GeoJSON standard)
         #[arg(long)]
         srid: Option<u32>,
+
+        /// Décimales des coordonnées (défaut : 7 en EPSG:4326, 2 sinon)
+        #[arg(long)]
+        precision: Option<u8>,
+
+        /// Archives traitées en parallèle (défaut : nombre de cœurs)
+        #[arg(short, long)]
+        jobs: Option<usize>,
     },
 }
 
-/// Arguments pour l'export vers PostGIS (commande par défaut)
-#[derive(clap::Args)]
-pub struct PostgisArgs {
-    /// Chemin vers l'archive EDIGEO (.tar.bz2) ou répertoire
-    #[arg(short, long)]
-    pub path: PathBuf,
+/// Arguments de l'import PostGIS (commande par défaut)
+#[derive(Args)]
+struct ImportArgs {
+    /// Archive EDIGEO (.tar.bz2) ou répertoire d'archives d'un même millésime
+    #[arg(short, long, required = true)]
+    path: Option<PathBuf>,
 
-    /// Date du millésime (format YYYY-MM, ex: 2024-01)
-    #[arg(short, long)]
-    pub date: String,
+    /// Millésime des données : AAAA-MM ou AAAA-MM-JJ (ex. 2025-01)
+    #[arg(short, long, required = true)]
+    date: Option<String>,
 
     /// Schéma PostgreSQL cible
     #[arg(long, default_value = "cadastre")]
-    pub schema: String,
+    schema: String,
 
-    /// Preset de config (full/light/bati) ou chemin vers un fichier JSON
+    /// Préréglage (full, light, bati) ou fichier JSON de configuration
     #[arg(long, default_value = "full")]
-    pub config: String,
+    config: String,
 
-    /// Supprimer le schéma avant l'import
-    #[arg(long)]
-    pub drop_schema: bool,
-
-    /// Supprimer les tables avant l'import (sans supprimer le schéma)
-    #[arg(long)]
-    pub drop_table: bool,
-
-    /// Ne pas créer les index à la fin de l'import
-    #[arg(long)]
-    pub skip_indexes: bool,
-
-    /// SRID cible pour les tables PostGIS (défaut: 4326 / WGS84)
+    /// SRID des tables
     #[arg(long, default_value_t = 4326)]
-    pub srid: u32,
-
-    /// Précision des coordonnées (décimales). Défaut: 7 pour SRID 4326 (~1cm), 2 pour SRID métrique
-    #[arg(long)]
-    pub precision: Option<u8>,
-
-    /// Code département (ex: 38, 2A) ou "fromFile" pour lire depuis l'archive
-    #[arg(long)]
-    pub dep: Option<String>,
-
-    /// Nombre maximum d'archives traitées en parallèle
-    #[arg(long, alias = "threads")]
-    pub jobs: Option<usize>,
-
-    /// Hôte PostgreSQL (défaut: $PGHOST ou localhost)
-    #[arg(long)]
-    pub host: Option<String>,
-
-    /// Nom de la base PostgreSQL (défaut: $PGDATABASE ou cadastre)
-    #[arg(long)]
-    pub database: Option<String>,
-
-    /// Utilisateur PostgreSQL (défaut: $PGUSER ou postgres)
-    #[arg(long)]
-    pub user: Option<String>,
-
-    /// Mot de passe PostgreSQL (défaut: $PGPASSWORD)
-    #[arg(long)]
-    pub password: Option<String>,
-
-    /// Port PostgreSQL (défaut: $PGPORT ou 5432)
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    /// Mode SSL: disable, prefer, require (défaut: $PGSSLMODE ou disable)
-    #[arg(long)]
-    pub ssl: Option<String>,
-}
-
-/// Exécute la commande import
-pub async fn cmd_import(
-    path: &Path,
-    date: &str,
-    schema: &str,
-    config_spec: &str,
-    drop_schema: bool,
-    drop_table: bool,
-    skip_indexes: bool,
     srid: u32,
+
+    /// Décimales des coordonnées (défaut : 7 en EPSG:4326, 2 sinon)
+    #[arg(long)]
     precision: Option<u8>,
-    dep: Option<String>,
-    host: Option<String>,
-    database: Option<String>,
-    user: Option<String>,
-    password: Option<String>,
-    port: Option<u16>,
-    ssl: Option<String>,
+
+    /// Les données fournies sont complètes pour leurs départements : clore les
+    /// communes connues de la base mais absentes (fusions de communes)
+    #[arg(long)]
+    complet: bool,
+
+    /// Retraiter aussi les communes dont les archives n'ont pas changé
+    #[arg(long)]
+    force: bool,
+
+    /// Supprimer le schéma avant l'import (tout l'historique est perdu)
+    #[arg(long)]
+    drop_schema: bool,
+
+    /// Supprimer les tables du cadastre avant l'import, sans toucher au reste du schéma
+    #[arg(long)]
+    drop_table: bool,
+
+    /// Ne pas créer les index spatiaux et d'identifiant en fin d'import
+    #[arg(long)]
+    skip_indexes: bool,
+
+    /// Archives traitées en parallèle (défaut : nombre de cœurs, 16 au plus)
+    #[arg(long, alias = "threads")]
     jobs: Option<usize>,
-) -> Result<()> {
-    // Valider le format de date
-    validate_date_format(date)?;
-    let valid_from = format!("{}-01", date); // YYYY-MM-01
 
-    // Déterminer la précision des coordonnées
-    // 4326 (degrés): 7 décimales ≈ 1 cm (6 décimales peut créer des auto-intersections)
-    // Métriques (Lambert, UTM): 2 décimales ≈ 1 cm
-    let coord_precision = precision.unwrap_or_else(|| if srid == 4326 { 7 } else { 2 });
-
-    info!(
-        path = %path.display(),
-        date = %date,
-        schema = schema,
-        config = config_spec,
-        drop_schema = drop_schema,
-        "Starting import"
-    );
-
-    // Collecter les archives
-    let archives = collect_archives(path)?;
-    let num_archives = archives.len();
-
-    if archives.is_empty() {
-        anyhow::bail!("No EDIGEO archives (.tar.bz2) found in {}", path.display());
-    }
-
-    let jobs = jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-    });
-
-    // Charger la configuration (presets Rust "full/light/bati" ou fichier JSON)
-    let config = load_import_config(config_spec)?;
-    let (table_specs, feature_type_to_table) = build_import_specs(&config)?;
-
-    let dep_label = dep.as_deref().unwrap_or("auto").to_string();
-    let dep_override = Arc::new(dep);
-
-    println!("=== Import {} ===", date);
-    println!("Path: {}", path.display());
-    println!("Archives: {}", archives.len());
-    println!("Schema: {}", schema);
-    println!("Config: {}", config_spec);
-    println!("Jobs: {}", jobs);
-    println!("Drop schema: {}", drop_schema);
-    println!("Drop tables: {}", drop_table);
-    println!("Skip indexes: {}", skip_indexes);
-    println!("Target SRID: {}", srid);
-    println!("Coordinate precision: {} decimals", coord_precision);
-    println!("Departement override: {}", dep_label);
-
-    // Connecter à PostgreSQL
-    let mut db_config = crate::export::pool::DatabaseConfig::from_env();
-    apply_database_overrides(&mut db_config, host, database, user, password, port, ssl);
-    println!(
-        "Database: {}@{}:{}/{} (SSL: {:?})",
-        db_config.user, db_config.host, db_config.port, db_config.dbname, db_config.ssl_mode
-    );
-
-    let pool = crate::export::pool::create_pool(&db_config).await?;
-    crate::export::pool::test_connection(&pool).await?;
-    println!("Connected to PostgreSQL");
-
-    // Créer le schéma et les tables
-    let pg_tables = table_specs
-        .iter()
-        .map(|t| crate::export::postgres::TableConfig {
-            name: t.name.clone(),
-            geometry_type: "Geometry".to_string(),
-            srid,
-            columns: t
-                .columns
-                .iter()
-                .map(|c| crate::export::postgres::ColumnConfig {
-                    name: c.name.clone(),
-                    pg_type: pg_type_for(&c.data_type).to_string(),
-                    source: c.source.clone(),
-                })
-                .collect(),
-        })
-        .collect::<Vec<_>>();
-
-    if drop_table {
-        crate::export::postgres::drop_tables(&pool, schema, &pg_tables).await?;
-    }
-    crate::export::postgres::create_schema(&pool, schema, &pg_tables, drop_schema).await?;
-    crate::export::postgres::create_staging_tables(&pool, schema, &pg_tables).await?;
-    println!("Schema ready");
-
-    // Pre-load existing hashes for incremental import (skip unchanged features)
-    let preload_started_at = std::time::Instant::now();
-    let mut existing_hashes: HashMap<usize, std::collections::HashSet<[u8; 32]>> = HashMap::new();
-    for (idx, table) in table_specs.iter().enumerate() {
-        if table.hash_geom {
-            let hashes =
-                crate::export::postgres::load_existing_hashes(&pool, schema, &table.name).await?;
-            if !hashes.is_empty() {
-                println!("  {} existing hashes for {}", hashes.len(), table.name);
-                existing_hashes.insert(idx, hashes);
-            }
-        }
-    }
-    let preload_duration = preload_started_at.elapsed();
-    if !existing_hashes.is_empty() {
-        println!("Hash preload: {:.2?}", preload_duration);
-    }
-    let existing_hashes = Arc::new(existing_hashes);
-
-    let copy_started_at = std::time::Instant::now();
-
-    // Démarrer 1 COPY stream par table (réduit drastiquement le nombre de transactions)
-    let mut senders: Vec<mpsc::Sender<crate::export::postgres::CopyChunk>> = Vec::new();
-    let mut copy_handles: Vec<(String, tokio::task::JoinHandle<Result<u64>>)> = Vec::new();
-
-    for table in &table_specs {
-        let (tx, rx) = mpsc::channel::<crate::export::postgres::CopyChunk>(16);
-        senders.push(tx);
-
-        let pool = pool.clone();
-        let schema = schema.to_string();
-        let logical_table = table.name.clone();
-        let table_name = format!("_staging_{}", table.name);
-        let dynamic_cols = table
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<Vec<_>>();
-
-        copy_handles.push((
-            logical_table,
-            tokio::spawn(async move {
-                crate::export::postgres::copy_csv_chunks(
-                    &pool,
-                    &schema,
-                    &table_name,
-                    &dynamic_cols,
-                    rx,
-                )
-                .await
-                .with_context(|| format!("COPY failed for {}.{}", schema, table_name))
-            }),
-        ));
-    }
-
-    // Parser et streamer en parallèle
-    let senders = Arc::new(senders);
-    let table_specs = Arc::new(table_specs);
-    let feature_type_to_table = Arc::new(feature_type_to_table);
-
-    let processed = Arc::new(AtomicUsize::new(0));
-    let parse_errors = Arc::new(AtomicUsize::new(0));
-    let skipped_types = Arc::new(AtomicUsize::new(0));
-    let invalid_geometries = Arc::new(AtomicUsize::new(0));
-    let skipped_existing = Arc::new(AtomicUsize::new(0));
-    let skipped_archives = Arc::new(AtomicUsize::new(0));
-
-    let pool_arc = Arc::new(pool.clone());
-    let schema_arc = Arc::new(schema.to_string());
-
-    stream::iter(archives.into_iter())
-        .for_each_concurrent(jobs, |archive_path| {
-            let senders = Arc::clone(&senders);
-            let table_specs = Arc::clone(&table_specs);
-            let feature_type_to_table = Arc::clone(&feature_type_to_table);
-            let existing_hashes = Arc::clone(&existing_hashes);
-            let valid_from = valid_from.clone();
-            let processed = Arc::clone(&processed);
-            let parse_errors = Arc::clone(&parse_errors);
-            let skipped_types = Arc::clone(&skipped_types);
-            let invalid_geometries = Arc::clone(&invalid_geometries);
-            let skipped_existing = Arc::clone(&skipped_existing);
-            let skipped_archives = Arc::clone(&skipped_archives);
-            let dep_override = Arc::clone(&dep_override);
-            let precision = coord_precision;
-            let pool = Arc::clone(&pool_arc);
-            let schema = Arc::clone(&schema_arc);
-
-            async move {
-                // Calculer le checksum de l'archive pour skip incrémental
-                let archive_name = archive_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                let checksum = match tokio::task::spawn_blocking({
-                    let path = archive_path.clone();
-                    move || compute_file_checksum(&path)
-                })
-                .await
-                {
-                    Ok(Ok(cs)) => cs,
-                    Ok(Err(e)) => {
-                        warn!("Failed to compute checksum for {}: {}", archive_path.display(), e);
-                        String::new()
-                    }
-                    Err(e) => {
-                        warn!("Checksum task failed for {}: {}", archive_path.display(), e);
-                        String::new()
-                    }
-                };
-
-                // Vérifier si l'archive a déjà été importée avec le même checksum
-                if !checksum.is_empty() {
-                    match crate::export::postgres::is_archive_already_imported(
-                        &pool, &schema, &archive_name, &checksum,
-                    )
-                    .await
-                    {
-                        Ok(true) => {
-                            // Archive déjà importée, skip
-                            skipped_archives.fetch_add(1, Ordering::Relaxed);
-                            processed.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            warn!("Failed to check archive status: {}", e);
-                        }
-                    }
-                }
-
-                let parse = tokio::task::spawn_blocking({
-                    let archive_path = archive_path.clone();
-                    move || edigeo::parse(&archive_path)
-                })
-                .await;
-
-                let result = match parse {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        warn!("Failed to parse {}: {}", archive_path.display(), e);
-                        parse_errors.fetch_add(1, Ordering::Relaxed);
-                        processed.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to join parse task for {}: {}",
-                            archive_path.display(),
-                            e
-                        );
-                        parse_errors.fetch_add(1, Ordering::Relaxed);
-                        processed.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                };
-
-                let departement = match &*dep_override {
-                    Some(value) if value.eq_ignore_ascii_case("fromfile") => {
-                        derive_dep_from_archive(&archive_path)
-                            .unwrap_or_else(|| result.departement.clone())
-                    }
-                    Some(value) => value.clone(),
-                    None => result.departement.clone(),
-                };
-                let epsg = result.projection.epsg;
-                let ewkt_prefix = format!("SRID={};", srid).into_bytes();
-
-                let reprojector = match SmartReprojector::new(epsg, srid) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!("Failed to build reprojector ({} → {}): {}", epsg, srid, e);
-                        parse_errors.fetch_add(1, Ordering::Relaxed);
-                        processed.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                };
-
-                const BATCH_SIZE: u64 = 5000;
-
-                let table_count = table_specs.len();
-                let mut buffers: Vec<BytesMut> =
-                    (0..table_count).map(|_| BytesMut::new()).collect();
-                let mut buffer_rows: Vec<u64> = vec![0; table_count];
-
-                let mut wkt_buf: Vec<u8> = Vec::with_capacity(1024);
-
-                // Extraire les valeurs calculées (comme Node.js)
-                let commune_idu = result
-                    .features
-                    .get("COMMUNE_id")
-                    .and_then(|f| f.first())
-                    .and_then(|f| f.properties.get("IDU"))
-                    .cloned()
-                    .unwrap_or_default();
-
-                let section_idu = result
-                    .features
-                    .get("SECTION_id")
-                    .and_then(|f| f.first())
-                    .and_then(|f| f.properties.get("IDU"))
-                    .cloned()
-                    .unwrap_or_default();
-
-                // Contexte calculé pour l'archive
-                let computed_context = ComputedContext {
-                    commune_id: commune_idu,
-                    section_id: section_idu,
-                };
-
-                for (feature_type, features) in result.features {
-                    let key = normalize_feature_type(&feature_type);
-                    let Some(&table_idx) = feature_type_to_table.get(&key) else {
-                        skipped_types.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
-
-                    let table = &table_specs[table_idx];
-                    let buf = &mut buffers[table_idx];
-
-                    // Allocations amorties par table / archive
-                    if buf.capacity() < 64 * 1024 {
-                        buf.reserve(64 * 1024);
-                    }
-
-                    for feature in features {
-                        let geometry = match reprojector.transform_geometry(&feature.geometry) {
-                            Ok(g) => round_geometry_coords(&g, precision),
-                            Err(e) => {
-                                warn!(
-                                    "Failed to reproject {} ({} → {}): {}",
-                                    feature.id, epsg, srid, e
-                                );
-                                parse_errors.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                        };
-
-                        // Skip si le hash existe déjà (import incrémental)
-                        if table.hash_geom {
-                            if let Some(hash_set) = existing_hashes.get(&table_idx) {
-                                let hash = crate::versioning::diff::geometry_hash(&geometry);
-                                if hash_set.contains(&hash) {
-                                    skipped_existing.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                            }
-                        }
-
-                        if let Err(e) = write_copy_row(
-                            buf,
-                            &feature,
-                            &geometry,
-                            &departement,
-                            &valid_from,
-                            &ewkt_prefix,
-                            &mut wkt_buf,
-                            table,
-                            &computed_context,
-                        ) {
-                            let msg = e.to_string();
-                            if msg.contains("Geometry not valid for PostGIS ingestion") {
-                                invalid_geometries.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                warn!(
-                                    "Failed to encode row ({} / {}): {}",
-                                    feature_type, feature.id, msg
-                                );
-                            }
-                            continue;
-                        }
-                        buffer_rows[table_idx] += 1;
-
-                        // Flush quand on atteint BATCH_SIZE rows (5000)
-                        if buffer_rows[table_idx] >= BATCH_SIZE {
-                            let rows = buffer_rows[table_idx];
-                            buffer_rows[table_idx] = 0;
-                            let data = buf.split().freeze();
-                            if rows > 0 && !data.is_empty() {
-                                if let Err(e) = senders[table_idx]
-                                    .send(crate::export::postgres::CopyChunk { data, rows })
-                                    .await
-                                {
-                                    warn!("Failed to send COPY chunk: {}", e);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Flush final
-                for (idx, buf) in buffers.into_iter().enumerate() {
-                    let rows = buffer_rows[idx];
-                    if rows == 0 || buf.is_empty() {
-                        continue;
-                    }
-                    let data = buf.freeze();
-                    if let Err(e) = senders[idx]
-                        .send(crate::export::postgres::CopyChunk { data, rows })
-                        .await
-                    {
-                        warn!("Failed to send final COPY chunk: {}", e);
-                    }
-                }
-
-                // Enregistrer le checksum de l'archive après import réussi
-                if !checksum.is_empty() {
-                    if let Err(e) = crate::export::postgres::record_archive_checksum(
-                        &pool, &schema, &archive_name, &checksum,
-                    )
-                    .await
-                    {
-                        warn!("Failed to record archive checksum: {}", e);
-                    }
-                }
-
-                let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                if done % 100 == 0 {
-                    info!(processed = done, "Import progress");
-                }
-            }
-        })
-        .await;
-
-    // Fermer les channels pour terminer les COPY
-    drop(senders);
-
-    let mut staged_by_table: HashMap<String, u64> = HashMap::new();
-    let mut total_staged: u64 = 0;
-    for (table, handle) in copy_handles {
-        let staged = handle.await??;
-        staged_by_table.insert(table, staged);
-        total_staged += staged;
-    }
-
-    let copy_duration = copy_started_at.elapsed();
-
-    // Merge staging -> final (DO NOTHING sur doublons)
-    let merge_started_at = std::time::Instant::now();
-    let mut inserted_by_table: HashMap<String, u64> = HashMap::new();
-    let mut merged_total: u64 = 0;
-    for table in table_specs.iter() {
-        let dynamic_cols = table
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<Vec<_>>();
-        let inserted = crate::export::postgres::merge_staging_into_table(
-            &pool,
-            schema,
-            &table.name,
-            &dynamic_cols,
-        )
-        .await?;
-        inserted_by_table.insert(table.name.clone(), inserted);
-        merged_total += inserted;
-        info!(
-            table = table.name.as_str(),
-            inserted = inserted,
-            "Merged staging table"
-        );
-    }
-
-    crate::export::postgres::drop_staging_tables(&pool, schema, &pg_tables).await?;
-
-    // Indexes après merge (beaucoup plus rapide que maintenir des indexes pendant l'import)
-    let merge_duration = merge_started_at.elapsed();
-
-    let indexes_started_at = std::time::Instant::now();
-    if !skip_indexes {
-        for table in table_specs.iter() {
-            crate::export::postgres::create_indexes(&pool, schema, &table.name).await?;
-        }
-    }
-    let indexes_duration = indexes_started_at.elapsed();
-
-    let total_errors = parse_errors.load(Ordering::Relaxed);
-    let total_skipped_types = skipped_types.load(Ordering::Relaxed);
-    let total_invalid_geometries = invalid_geometries.load(Ordering::Relaxed);
-    let total_skipped_existing = skipped_existing.load(Ordering::Relaxed);
-    let total_skipped_archives = skipped_archives.load(Ordering::Relaxed);
-
-    println!("\n\n=== Summary ===");
-    println!("Date: {}", date);
-    if total_skipped_archives > 0 {
-        println!(
-            "Skipped archives (unchanged): {}/{}",
-            total_skipped_archives, num_archives
-        );
-    }
-    if total_skipped_existing > 0 {
-        println!("Skipped features (already exist): {}", total_skipped_existing);
-    }
-    println!("Rows staged: {}", total_staged);
-    println!("Rows inserted: {}", merged_total);
-    println!("Copy duration: {:.2?}", copy_duration);
-    println!("Merge duration: {:.2?}", merge_duration);
-    if skip_indexes {
-        println!("Indexes: skipped");
-    } else {
-        println!("Indexes duration: {:.2?}", indexes_duration);
-    }
-
-    println!("\nPer-table:");
-    for table in table_specs.iter() {
-        let staged = staged_by_table.get(&table.name).copied().unwrap_or(0);
-        let inserted = inserted_by_table.get(&table.name).copied().unwrap_or(0);
-        let duplicates = staged.saturating_sub(inserted);
-        println!(
-            "- {}: staged {}, inserted {}, duplicates {}",
-            table.name, staged, inserted, duplicates
-        );
-    }
-
-    if total_errors > 0 {
-        println!("Parse errors: {}", total_errors);
-    }
-    if total_skipped_types > 0 {
-        println!(
-            "Skipped feature groups (unconfigured): {}",
-            total_skipped_types
-        );
-    }
-    if total_invalid_geometries > 0 {
-        println!("Skipped invalid geometries: {}", total_invalid_geometries);
-    }
-
-    info!(
-        "Import complete: {} inserted, {} parse errors",
-        merged_total, total_errors
-    );
-
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ColumnSpec {
-    name: String,
-    source: String,
-    data_type: String,
-    prefix_dep: bool,
-}
-
-#[derive(Debug, Clone)]
-struct TableSpec {
-    name: String,
-    columns: Vec<ColumnSpec>,
-    hash_geom: bool,
-}
-
-fn load_import_config(spec: &str) -> Result<crate::config::Config> {
-    match spec {
-        "full" | "light" | "bati" => crate::config::Config::from_preset(spec),
-        _ => crate::config::Config::load(Path::new(spec)),
-    }
-}
-
-fn normalize_feature_type(feature_type: &str) -> String {
-    feature_type.trim().to_uppercase()
-}
-
-fn is_reserved_column(name: &str) -> bool {
-    matches!(
-        name,
-        "row_id"
-            | "id"
-            | "departement"
-            | "geometry"
-            | "valid_from"
-            | "valid_to"
-            | "geometry_hash"
-            | "created_at"
-            | "updated_at"
-    )
-}
-
-fn pg_type_for(data_type: &str) -> &'static str {
-    match data_type.to_ascii_lowercase().as_str() {
-        "text" => "TEXT",
-        "varchar" => "TEXT",
-        "integer" | "int" => "INTEGER",
-        "smallint" => "SMALLINT",
-        "bigint" => "BIGINT",
-        "float" | "double" | "double precision" => "DOUBLE PRECISION",
-        "boolean" | "bool" => "BOOLEAN",
-        "date" => "DATE",
-        _ => "TEXT",
-    }
-}
-
-fn apply_database_overrides(
-    config: &mut crate::export::pool::DatabaseConfig,
+    /// Hôte PostgreSQL (défaut : $PGHOST ou localhost)
+    #[arg(long)]
     host: Option<String>,
-    database: Option<String>,
-    user: Option<String>,
-    password: Option<String>,
+
+    /// Port PostgreSQL (défaut : $PGPORT ou 5432)
+    #[arg(long)]
     port: Option<u16>,
+
+    /// Base de données (défaut : $PGDATABASE ou cadastre)
+    #[arg(long)]
+    database: Option<String>,
+
+    /// Utilisateur (défaut : $PGUSER ou postgres)
+    #[arg(long)]
+    user: Option<String>,
+
+    /// Mot de passe (préférer la variable $PGPASSWORD)
+    #[arg(long)]
+    password: Option<String>,
+
+    /// Chiffrement : disable, prefer ou require (défaut : $PGSSLMODE ou disable).
+    /// Dès que la connexion est chiffrée (require, ou prefer si le serveur le
+    /// propose), le certificat du serveur est vérifié.
+    #[arg(long)]
     ssl: Option<String>,
-) {
-    if let Some(host) = host {
-        config.host = host;
+
+    /// Autorité de certification du serveur, au format PEM (défaut : $PGSSLROOTCERT)
+    #[arg(long, value_name = "FICHIER")]
+    sslrootcert: Option<PathBuf>,
+
+    /// Obsolète : le département est déduit du nom des archives
+    #[arg(long, hide = true)]
+    dep: Option<String>,
+
+    /// Nombre approximatif d'archives par transaction
+    #[arg(long, hide = true, default_value_t = 2000)]
+    batch_size: usize,
+}
+
+impl Cli {
+    /// Analyse la ligne de commande du programme (et quitte en cas d'erreur)
+    pub fn from_command_line() -> Self {
+        Self::try_from_args(std::env::args_os()).unwrap_or_else(|error| error.exit())
     }
-    if let Some(database) = database {
-        config.dbname = database;
+
+    /// Analyse une ligne de commande.
+    ///
+    /// Une option de l'import placée avant une sous-commande (`--srid 4326
+    /// to-geojson …`) serait acceptée puis ignorée : elle est refusée.
+    pub fn try_from_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        use clap::parser::ValueSource;
+        use clap::{CommandFactory, FromArgMatches};
+
+        let command = Self::command();
+        let matches = command.clone().try_get_matches_from(args)?;
+        if let Some((subcommand, _)) = matches.subcommand() {
+            let misplaced: Vec<String> = command
+                .get_arguments()
+                .filter(|arg| !arg.is_global_set())
+                .filter(|arg| {
+                    matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
+                })
+                .map(|arg| match arg.get_long() {
+                    Some(long) => format!("--{long}"),
+                    None => arg.get_id().to_string(),
+                })
+                .collect();
+            if !misplaced.is_empty() {
+                return Err(command.clone().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!(
+                        "{} : option(s) de l'import, sans effet sur « {subcommand} ». Les \
+                         options de « {subcommand} » se placent après son nom.",
+                        misplaced.join(", ")
+                    ),
+                ));
+            }
+        }
+        Self::from_arg_matches(&matches)
     }
-    if let Some(user) = user {
-        config.user = user;
-    }
-    if let Some(password) = password {
-        config.password = Some(password);
-    }
-    if let Some(port) = port {
-        config.port = port;
-    }
-    if let Some(ssl) = ssl {
-        if let Ok(mode) = ssl.parse() {
-            config.ssl_mode = mode;
+
+    /// Exécute la commande demandée
+    pub async fn run(self) -> Result<ExitCode> {
+        match self.command {
+            Some(Command::ToGeojson {
+                path,
+                output,
+                srid,
+                precision,
+                jobs,
+            }) => export(
+                &path,
+                &output,
+                ExportOptions { srid, precision },
+                jobs,
+                self.quiet,
+            ),
+            None => {
+                let options = self.import.into_options()?;
+                let report = import::run(&options).await?;
+                if !self.quiet {
+                    print!("{}", render_report(&report));
+                }
+                for failure in &report.failures {
+                    warn!("échec : {} : {}", failure.archive, failure.error);
+                }
+                Ok(if report.is_success() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
         }
     }
 }
 
-fn build_import_specs(
-    config: &crate::config::Config,
-) -> Result<(Vec<TableSpec>, HashMap<String, usize>)> {
-    let mut tables: Vec<TableSpec> = Vec::new();
-    let mut table_index_by_name: HashMap<String, usize> = HashMap::new();
-    let mut feature_type_to_table: HashMap<String, usize> = HashMap::new();
+impl ImportArgs {
+    fn into_options(self) -> Result<ImportOptions> {
+        let mut db = DbConfig::from_env()?;
+        if let Some(host) = self.host {
+            db.host = host;
+        }
+        if let Some(port) = self.port {
+            db.port = port;
+        }
+        if let Some(database) = self.database {
+            db.dbname = database;
+        }
+        if let Some(user) = self.user {
+            db.user = user;
+        }
+        if self.password.is_some() {
+            db.password = self.password;
+        }
+        if let Some(ssl) = &self.ssl {
+            db.ssl = SslMode::parse(ssl).context("--ssl")?;
+        }
+        if self.sslrootcert.is_some() {
+            db.ssl_root_cert = self.sslrootcert;
+        }
+        if self.dep.is_some() {
+            warn!("--dep est obsolète et ignoré : le département est déduit du nom des archives");
+        }
 
-    for (feature_type, table_cfg) in &config.tables {
-        let idx = *table_index_by_name
-            .entry(table_cfg.table.clone())
-            .or_insert_with(|| {
-                let idx = tables.len();
-                tables.push(TableSpec {
-                    name: table_cfg.table.clone(),
-                    columns: Vec::new(),
-                    hash_geom: table_cfg.hash_geom,
-                });
-                idx
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        Ok(ImportOptions {
+            path: self.path.context("--path est requis")?,
+            date: Date::parse_millesime(&self.date.context("--date est requis")?)?,
+            schema: self.schema,
+            layout: Config::load(&self.config)?.layout()?,
+            srid: self.srid,
+            precision: self.precision,
+            jobs: self.jobs.unwrap_or(cores.min(16)).clamp(1, 64),
+            drop_schema: self.drop_schema,
+            drop_tables: self.drop_table,
+            skip_indexes: self.skip_indexes,
+            complete: self.complet,
+            force: self.force,
+            batch_archives: self.batch_size,
+            db,
+        })
+    }
+}
+
+fn export(
+    path: &std::path::Path,
+    output: &std::path::Path,
+    options: ExportOptions,
+    jobs: Option<usize>,
+    quiet: bool,
+) -> Result<ExitCode> {
+    // Options vérifiées avant d'ouvrir la première archive
+    if options.precision.is_some_and(|p| p > 15) {
+        bail!("--precision : 15 décimales au plus");
+    }
+    if let Some(srid) = options.srid {
+        Reprojector::new(4326, srid).context("--srid")?;
+    }
+
+    let archives = import::find_archives(path)?;
+    // Une archive = un sous-répertoire de sortie à son nom : deux archives de
+    // même nom s'écraseraient
+    let mut names: HashMap<&std::ffi::OsStr, &PathBuf> = HashMap::new();
+    for archive in &archives {
+        if let Some(name) = archive.file_name() {
+            if let Some(other) = names.insert(name, archive) {
+                bail!(
+                    "deux archives portent le même nom ({} et {}) et s'écriraient au même \
+                     endroit : exportez-les séparément, vers des répertoires distincts",
+                    other.display(),
+                    archive.display()
+                );
+            }
+        }
+    }
+
+    // Les archives sont indépendantes : un fil d'exécution en prend une à la fois
+    let jobs = jobs
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1)
+        .clamp(1, archives.len().max(1));
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, Result<geojson::ExportSummary>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(archive) = archives.get(index) else {
+                    break;
+                };
+                let result = geojson::export_archive(archive, output, &options);
+                done.lock().expect("verrou d'export").push((index, result));
             });
+        }
+    });
+    let mut done = done.into_inner().expect("verrou d'export");
+    done.sort_by_key(|(index, _)| *index);
 
-        let cols = table_cfg
-            .fields
-            .iter()
-            .filter(|f| !is_reserved_column(f.target.as_str()))
-            .map(|f| ColumnSpec {
-                name: f.target.clone(),
-                source: f.source.clone(),
-                data_type: f.data_type.clone(),
-                prefix_dep: f.prefix_dep,
-            })
-            .collect::<Vec<_>>();
-
-        if tables[idx].columns.is_empty() {
-            tables[idx].columns = cols;
-        } else if tables[idx].columns != cols {
-            anyhow::bail!(
-                "Conflicting table configs for '{}': multiple feature types map to the same table with different column layouts",
-                tables[idx].name
+    let (mut features, mut files, mut rejected, mut failed) = (0, 0, 0, 0);
+    let mut without_geometry = 0;
+    for (index, result) in done {
+        let archive = &archives[index];
+        match result {
+            Ok(summary) => {
+                features += summary.features;
+                files += summary.files.len();
+                without_geometry += summary.without_geometry.len();
+                for message in &summary.without_geometry {
+                    debug!(
+                        "{} : objet conservé sans son contour : {message}",
+                        archive.display()
+                    );
+                }
+                rejected += summary.rejected.len();
+                for message in &summary.rejected {
+                    debug!("{} : objet ignoré : {message}", archive.display());
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                warn!("échec : {} : {error:#}", archive.display());
+            }
+        }
+    }
+    if !quiet {
+        println!(
+            "{} archive(s) exportée(s) vers {} : {features} objets dans {files} fichiers",
+            archives.len() - failed,
+            output.display()
+        );
+        if without_geometry > 0 {
+            println!(
+                "{without_geometry} objet(s) identifié(s) au contour inexploitable, exporté(s) avec un simple point de position"
             );
         }
-
-        tables[idx].hash_geom = tables[idx].hash_geom || table_cfg.hash_geom;
-
-        let ft = normalize_feature_type(feature_type);
-        feature_type_to_table.insert(ft.clone(), idx);
-
-        // Tolérance: si on reçoit des types sans suffixe `_id`, on mappe aussi.
-        if let Some(stripped) = ft.strip_suffix("_ID") {
-            feature_type_to_table.insert(stripped.to_string(), idx);
+        if rejected > 0 {
+            println!("{rejected} objet(s) ignoré(s) (sans identifiant et sans géométrie exploitable, ou hors du domaine de la projection)");
+        }
+        if failed > 0 {
+            println!("{failed} archive(s) en échec");
         }
     }
-
-    Ok((tables, feature_type_to_table))
-}
-
-fn derive_dep_from_archive(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let rest = name.strip_prefix("edigeo-")?;
-    let mut chars = rest.chars();
-    let mut dep = String::new();
-
-    while dep.len() < 2 {
-        match chars.next() {
-            Some(c) if c.is_ascii_digit() => {
-                dep.push(c);
-            }
-            Some(c @ 'A') | Some(c @ 'B') if dep == "2" => {
-                dep.push(c);
-                break;
-            }
-            _ => break,
-        }
-    }
-
-    if dep == "97" || dep == "98" {
-        if let Some(c) = chars.next() {
-            if c.is_ascii_digit() {
-                dep.push(c);
-            }
-        }
-    }
-
-    if dep.len() >= 2 {
-        Some(dep)
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
     } else {
-        None
-    }
+        ExitCode::FAILURE
+    })
 }
 
-/// Parse un nombre EDIGEO qui peut avoir des formats spéciaux:
-/// - "+1895." → 1895.0
-/// - "01" → 1.0
-/// - "+45.5" → 45.5
-fn parse_edigeo_number(raw: &str) -> Option<f64> {
-    let v = raw.trim();
-    if v.is_empty() {
-        return None;
-    }
-
-    // Retirer le + au début et le . à la fin si orphelin
-    let cleaned = v
-        .trim_start_matches('+')
-        .trim_end_matches(|c: char| c == '.' && !v.contains('.'));
-
-    // Cas spécial: "1895." → "1895"
-    let cleaned = if cleaned.ends_with('.') && !cleaned.contains('e') {
-        &cleaned[..cleaned.len() - 1]
-    } else {
-        cleaned
-    };
-
-    cleaned.parse::<f64>().ok()
-}
-
-/// Arrondit les coordonnées d'une géométrie à la précision spécifiée
-fn round_geometry_coords(geom: &geo::Geometry, decimals: u8) -> geo::Geometry {
-    use geo::{Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
-
-    let factor = 10_f64.powi(decimals as i32);
-
-    let round_coord = |c: &Coord| -> Coord {
-        Coord {
-            x: (c.x * factor).round() / factor,
-            y: (c.y * factor).round() / factor,
-        }
-    };
-
-    let round_line = |ls: &LineString| -> LineString {
-        LineString::new(ls.0.iter().map(round_coord).collect())
-    };
-
-    match geom {
-        Geometry::Point(p) => {
-            let c = round_coord(&p.0);
-            Geometry::Point(Point::from(c))
-        }
-        Geometry::LineString(ls) => Geometry::LineString(round_line(ls)),
-        Geometry::Polygon(poly) => {
-            let exterior = round_line(poly.exterior());
-            let interiors: Vec<LineString> = poly.interiors().iter().map(round_line).collect();
-            Geometry::Polygon(Polygon::new(exterior, interiors))
-        }
-        Geometry::MultiPoint(mp) => {
-            let points: Vec<Point> = mp.0.iter().map(|p| Point::from(round_coord(&p.0))).collect();
-            Geometry::MultiPoint(MultiPoint::new(points))
-        }
-        Geometry::MultiLineString(mls) => {
-            let lines: Vec<LineString> = mls.0.iter().map(round_line).collect();
-            Geometry::MultiLineString(MultiLineString::new(lines))
-        }
-        Geometry::MultiPolygon(mpoly) => {
-            let polys: Vec<Polygon> = mpoly.0.iter().map(|poly| {
-                let exterior = round_line(poly.exterior());
-                let interiors: Vec<LineString> = poly.interiors().iter().map(round_line).collect();
-                Polygon::new(exterior, interiors)
-            }).collect();
-            Geometry::MultiPolygon(MultiPolygon::new(polys))
-        }
-        // Pour les autres types, on retourne tel quel
-        other => other.clone(),
-    }
-}
-
-/// Contexte calculé par archive (valeurs dérivées comme Node.js)
-struct ComputedContext {
-    /// IDU de la première commune de l'archive
-    commune_id: String,
-    /// IDU de la première section de l'archive
-    section_id: String,
-}
-
-fn push_csv_text_field(buf: &mut BytesMut, value: &str) {
-    buf.extend_from_slice(b"\"");
-    for b in value.as_bytes() {
-        match *b {
-            b'"' => buf.extend_from_slice(b"\"\""),
-            b'\n' | b'\r' => buf.extend_from_slice(b" "),
-            _ => buf.extend_from_slice(&[*b]),
-        }
-    }
-    buf.extend_from_slice(b"\"");
-}
-
-fn write_copy_row(
-    buf: &mut BytesMut,
-    feature: &edigeo::Feature,
-    geometry: &geo::Geometry,
-    departement: &str,
-    valid_from: &str,
-    ewkt_prefix: &[u8],
-    wkt_buf: &mut Vec<u8>,
-    table: &TableSpec,
-    computed: &ComputedContext,
-) -> Result<()> {
-    let start_len = buf.len();
-
-    let res: Result<()> = (|| {
-        // id (préfixé avec le département pour unicité France entière)
-        let prefixed_id = format!("{}{}", departement, feature.id);
-        push_csv_text_field(buf, &prefixed_id);
-        buf.extend_from_slice(b"|");
-
-        // departement
-        push_csv_text_field(buf, departement);
-        buf.extend_from_slice(b"|");
-
-        // geometry (EWKT: SRID=...;WKT)
-        if !geometry_ok_for_postgis(geometry) {
-            anyhow::bail!("Geometry not valid for PostGIS ingestion (too few points)");
-        }
-        wkt_buf.clear();
-        {
-            let mut writer = WktWriter::new(&mut *wkt_buf);
-            geometry
-                .process_geom(&mut writer)
-                .context("Failed to encode geometry to WKT")?;
-        }
-        buf.extend_from_slice(b"\"");
-        buf.extend_from_slice(ewkt_prefix);
-        buf.extend_from_slice(&wkt_buf[..]);
-        buf.extend_from_slice(b"\"");
-        buf.extend_from_slice(b"|");
-
-        // valid_from (date ISO)
-        buf.extend_from_slice(valid_from.as_bytes());
-        buf.extend_from_slice(b"|");
-
-        // geometry_hash (optionnel selon config)
-        if table.hash_geom {
-            let hash = crate::versioning::diff::geometry_hash(geometry);
-            let hash_hex = hex::encode(hash);
-            buf.extend_from_slice(b"\\x");
-            buf.extend_from_slice(hash_hex.as_bytes());
-        }
-
-        // Colonnes dynamiques
-        for col in &table.columns {
-            buf.extend_from_slice(b"|");
-
-            // Valeurs calculées (comme Node.js "const")
-            let raw_value: &str = match col.source.as_str() {
-                "IDU_COMMUNE" => &computed.commune_id,
-                "IDU_SECTION" => &computed.section_id,
-                _ => feature
-                    .properties
-                    .get(&col.source)
-                    .map(String::as_str)
-                    .unwrap_or(""),
-            };
-
-            // Appliquer le préfixe département si demandé (comme addDep de Node.js)
-            let final_value: std::borrow::Cow<str> = if col.prefix_dep && !raw_value.is_empty() {
-                std::borrow::Cow::Owned(format!("{}{}", departement, raw_value))
-            } else {
-                std::borrow::Cow::Borrowed(raw_value)
-            };
-            let raw = final_value.as_ref();
-
-            match col.data_type.to_ascii_lowercase().as_str() {
-                "integer" | "int" | "smallint" | "bigint" => {
-                    // EDIGEO peut avoir des formats comme "+1895." → on nettoie
-                    if let Some(n) = parse_edigeo_number(raw) {
-                        buf.extend_from_slice(n.trunc().to_string().as_bytes());
-                    }
-                }
-                "float" | "double" | "double precision" => {
-                    if let Some(n) = parse_edigeo_number(raw) {
-                        buf.extend_from_slice(n.to_string().as_bytes());
-                    }
-                }
-                _ => push_csv_text_field(buf, raw),
-            }
-        }
-
-        buf.extend_from_slice(b"\n");
-        Ok(())
-    })();
-
-    if res.is_err() {
-        buf.truncate(start_len);
-    }
-
-    res
-}
-
-fn geometry_ok_for_postgis(geom: &geo::Geometry) -> bool {
-    use geo::{Geometry, LineString, MultiLineString, MultiPolygon, Polygon};
-
-    fn ring_ok(r: &LineString) -> bool {
-        // LinearRing: >= 4 points, first == last
-        if r.0.len() < 4 {
-            return false;
-        }
-        match (r.0.first(), r.0.last()) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
-    }
-
-    fn polygon_ok(p: &Polygon) -> bool {
-        ring_ok(p.exterior()) && p.interiors().iter().all(ring_ok)
-    }
-
-    fn multilines_ok(mls: &MultiLineString) -> bool {
-        mls.0.iter().all(|ls| ls.0.len() >= 2)
-    }
-
-    fn multipoly_ok(mp: &MultiPolygon) -> bool {
-        mp.0.iter().all(polygon_ok)
-    }
-
-    match geom {
-        Geometry::Point(_) => true,
-        Geometry::MultiPoint(_) => true,
-        Geometry::LineString(ls) => ls.0.len() >= 2,
-        Geometry::MultiLineString(mls) => multilines_ok(mls),
-        Geometry::Polygon(p) => polygon_ok(p),
-        Geometry::MultiPolygon(mp) => multipoly_ok(mp),
-        Geometry::GeometryCollection(gc) => gc.0.iter().all(geometry_ok_for_postgis),
-        _ => true,
-    }
-}
-
-/// Exécute la commande export
-pub async fn cmd_export(path: &Path, output: &Path, target_srid: Option<u32>) -> Result<()> {
-    info!(
-        "Export: path={}, output={}, srid={:?}",
-        path.display(),
-        output.display(),
-        target_srid
+/// Met en forme le bilan d'un import
+pub fn render_report(report: &ImportReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Millésime {} : {} archives ({} intégrées, {} inchangées, {} en échec{}), \
+         {} communes intégrées, {} inchangées, en {:.1} s",
+        report.millesime,
+        report.archives,
+        report.archives_imported,
+        report.archives_unchanged,
+        report.failures.len(),
+        if report.archives_not_integrated > 0 {
+            format!(
+                ", {} écartées avec leur commune",
+                report.archives_not_integrated
+            )
+        } else {
+            String::new()
+        },
+        report.communes_imported,
+        report.communes_unchanged,
+        report.duration_secs
     );
 
-    std::fs::create_dir_all(output)?;
-
-    if path.is_dir() {
-        export_directory(path, output, target_srid)?;
-    } else {
-        export_single_archive(path, output, target_srid)?;
-    }
-
-    Ok(())
-}
-
-/// Valide le format de date YYYY-MM
-fn validate_date_format(date: &str) -> Result<()> {
-    if date.len() != 7 || date.chars().nth(4) != Some('-') {
-        anyhow::bail!(
-            "Invalid date format: '{}'. Expected YYYY-MM (e.g., 2024-01)",
-            date
+    let width = report
+        .tables
+        .keys()
+        .map(String::len)
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let _ = writeln!(
+        out,
+        "\n  {:<width$}  {:>10}  {:>10}  {:>10}  {:>10}",
+        "table", "créés", "modifiés", "supprimés", "inchangés"
+    );
+    for (name, stats) in &report.tables {
+        let _ = writeln!(
+            out,
+            "  {name:<width$}  {:>10}  {:>10}  {:>10}  {:>10}",
+            stats.created, stats.modified, stats.deleted, stats.unchanged
         );
     }
+    out.push('\n');
 
-    let year: u32 = date[0..4]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid year in date: {}", date))?;
-    let month: u32 = date[5..7]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid month in date: {}", date))?;
-
-    if !(1900..=2100).contains(&year) {
-        anyhow::bail!("Year out of range: {}", year);
-    }
-    if !(1..=12).contains(&month) {
-        anyhow::bail!("Month must be 01-12, got: {:02}", month);
-    }
-
-    Ok(())
-}
-
-/// Exporte une seule archive EDIGEO vers GeoJSON
-fn export_single_archive(path: &Path, output: &Path, target_srid: Option<u32>) -> Result<()> {
-    let parse_result = edigeo::parse(path)?;
-
-    info!(
-        "Parsed: {} feature types, projection=EPSG:{}",
-        parse_result.features.len(),
-        parse_result.projection.epsg
-    );
-
-    // Créer le reprojector si nécessaire
-    #[cfg(feature = "reproject")]
-    let reprojector = target_srid
-        .filter(|&srid| srid != parse_result.projection.epsg)
-        .map(|srid| SmartReprojector::new(parse_result.projection.epsg, srid))
-        .transpose()?;
-
-    let output_epsg = target_srid.unwrap_or(parse_result.projection.epsg);
-
-    for (feature_type, features) in &parse_result.features {
-        let filename = feature_type.to_lowercase();
-        let output_file = output.join(format!("{}.geojson", filename));
-
-        #[cfg(feature = "reproject")]
-        if let Some(ref reproj) = reprojector {
-            // Reprojeter et exporter
-            let reprojected: Result<Vec<edigeo::Feature>> = features
-                .iter()
-                .map(|f| {
-                    let new_geom = reproj.transform_geometry(&f.geometry)?;
-                    Ok(edigeo::Feature {
-                        id: f.id.clone(),
-                        geometry: new_geom,
-                        properties: f.properties.clone(),
-                        feature_type: f.feature_type.clone(),
-                    })
-                })
-                .collect();
-            let reprojected = reprojected?;
-            let proj = edigeo::Projection {
-                epsg: output_epsg,
-                name: "",
-            };
-            crate::export::geojson::export_to_geojson(&reprojected, &proj, &output_file)?;
-        } else {
-            crate::export::geojson::export_to_geojson(
-                features,
-                &parse_result.projection,
-                &output_file,
-            )?;
-        }
-
-        #[cfg(not(feature = "reproject"))]
-        crate::export::geojson::export_to_geojson(
-            features,
-            &parse_result.projection,
-            &output_file,
-        )?;
-
-        info!(
-            "Exported {} {} to {}",
-            features.len(),
-            feature_type,
-            output_file.display()
+    let repaired: u64 = report.tables.values().map(|s| s.repaired).sum();
+    let conflicts: u64 = report.tables.values().map(|s| s.conflicts).sum();
+    let replaced: u64 = report.tables.values().map(|s| s.replaced).sum();
+    if replaced > 0 {
+        let _ = writeln!(
+            out,
+            "{replaced} version(s) d'un import précédent du même millésime remplacée(s)"
         );
     }
-
-    println!(
-        "Export complete: {} types to {} (EPSG:{})",
-        parse_result.features.len(),
-        output.display(),
-        output_epsg
-    );
-
-    Ok(())
-}
-
-/// Exporte un dossier d'archives EDIGEO en parallèle
-fn export_directory(path: &Path, output: &Path, target_srid: Option<u32>) -> Result<()> {
-    let archives = collect_archives(path)?;
-
-    if archives.is_empty() {
-        anyhow::bail!("No EDIGEO archives found in {}", path.display());
+    if repaired > 0 {
+        let _ = writeln!(
+            out,
+            "{repaired} géométrie(s) invalide(s) corrigée(s) par PostGIS (détail avec -v)"
+        );
     }
-
-    info!("Found {} archives to export", archives.len());
-
-    let success_count = Arc::new(AtomicUsize::new(0));
-    let error_count = Arc::new(AtomicUsize::new(0));
-    let feature_count = Arc::new(AtomicUsize::new(0));
-
-    archives.par_iter().for_each(|archive_path| {
-        match process_archive_for_export(archive_path, output, target_srid) {
-            Ok(count) => {
-                success_count.fetch_add(1, Ordering::Relaxed);
-                feature_count.fetch_add(count, Ordering::Relaxed);
-            }
-            Err(e) => {
-                warn!("Failed to export {}: {}", archive_path.display(), e);
-                error_count.fetch_add(1, Ordering::Relaxed);
-            }
+    if conflicts > 0 {
+        let _ = writeln!(
+            out,
+            "{conflicts} objet(s) décrit(s) plusieurs fois avec des contenus différents (un exemplaire conservé)"
+        );
+    }
+    if report.objects_without_geometry > 0 {
+        let _ = writeln!(
+            out,
+            "{} objet(s) identifié(s) au contour inexploitable dans l'archive, conservé(s) avec un simple point de position (détail avec -v)",
+            report.objects_without_geometry
+        );
+    }
+    if report.rejected_objects > 0 {
+        let _ = writeln!(
+            out,
+            "{} objet(s) sans identifiant ignoré(s) car leur géométrie est inexploitable dans l'archive (détail avec -v)",
+            report.rejected_objects
+        );
+    }
+    if report.bad_values > 0 {
+        let _ = writeln!(
+            out,
+            "{} valeur(s) d'attribut non convertible(s) dans le type demandé, remplacée(s) par NULL",
+            report.bad_values
+        );
+        for (column, example) in &report.bad_value_examples {
+            let _ = writeln!(out, "    {column} : par exemple « {example} »");
         }
-    });
-
-    let success = success_count.load(Ordering::Relaxed);
-    let errors = error_count.load(Ordering::Relaxed);
-    let features = feature_count.load(Ordering::Relaxed);
-
-    let epsg_info = target_srid
-        .map(|s| format!(" (EPSG:{})", s))
-        .unwrap_or_default();
-
-    println!(
-        "Export complete: {}/{} archives, {} features{}",
-        success,
-        archives.len(),
-        features,
-        epsg_info
-    );
-
-    if errors > 0 {
-        warn!("{} archives failed", errors);
     }
-
-    Ok(())
-}
-
-/// Traite une archive pour l'export
-fn process_archive_for_export(
-    archive_path: &Path,
-    output: &Path,
-    target_srid: Option<u32>,
-) -> Result<usize> {
-    let parse_result = edigeo::parse(archive_path)
-        .with_context(|| format!("Failed to parse {}", archive_path.display()))?;
-
-    let archive_name = get_archive_basename(archive_path);
-    let archive_output = output.join(&archive_name);
-    std::fs::create_dir_all(&archive_output)?;
-
-    // Créer le reprojector si nécessaire
-    #[cfg(feature = "reproject")]
-    let reprojector = target_srid
-        .filter(|&srid| srid != parse_result.projection.epsg)
-        .map(|srid| SmartReprojector::new(parse_result.projection.epsg, srid))
-        .transpose()?;
-
-    let output_epsg = target_srid.unwrap_or(parse_result.projection.epsg);
-
-    let mut total_features = 0;
-
-    for (feature_type, features) in &parse_result.features {
-        let filename = feature_type.to_lowercase();
-        let output_file = archive_output.join(format!("{}.geojson", filename));
-
-        #[cfg(feature = "reproject")]
-        if let Some(ref reproj) = reprojector {
-            let reprojected: Result<Vec<edigeo::Feature>> = features
-                .iter()
-                .map(|f| {
-                    let new_geom = reproj.transform_geometry(&f.geometry)?;
-                    Ok(edigeo::Feature {
-                        id: f.id.clone(),
-                        geometry: new_geom,
-                        properties: f.properties.clone(),
-                        feature_type: f.feature_type.clone(),
-                    })
-                })
-                .collect();
-            let reprojected = reprojected?;
-            let proj = edigeo::Projection {
-                epsg: output_epsg,
-                name: "",
-            };
-            crate::export::geojson::export_to_geojson(&reprojected, &proj, &output_file)?;
+    if !report.missing_communes.is_empty() {
+        let list = sample(&report.missing_communes);
+        if report.missing_communes_closed {
+            let _ = writeln!(
+                out,
+                "{} commune(s) absente(s) des données, close(s) à ce millésime : {list}",
+                report.missing_communes.len()
+            );
         } else {
-            crate::export::geojson::export_to_geojson(
-                features,
-                &parse_result.projection,
-                &output_file,
-            )?;
+            let _ = writeln!(
+                out,
+                "{} commune(s) connue(s) de la base sont absentes des données fournies ({list}). \
+                 Si elles ont disparu (fusion de communes), relancez avec --complet pour clore leurs objets.",
+                report.missing_communes.len()
+            );
         }
-
-        #[cfg(not(feature = "reproject"))]
-        crate::export::geojson::export_to_geojson(
-            features,
-            &parse_result.projection,
-            &output_file,
-        )?;
-
-        total_features += features.len();
     }
-
-    Ok(total_features)
+    if !report.failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "ATTENTION : {} archive(s) en échec ; {} commune(s) laissée(s) dans leur état précédent : {}",
+            report.failures.len(),
+            report.communes_not_updated.len(),
+            sample(&report.communes_not_updated)
+        );
+    }
+    out
 }
 
-/// Extrait le nom de base d'une archive (sans .tar.bz2, .tar, .bz2)
-fn get_archive_basename(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
-
-    // Supprimer les extensions connues
-    let name = name
-        .strip_suffix(".tar.bz2")
-        .or_else(|| name.strip_suffix(".bz2"))
-        .or_else(|| name.strip_suffix(".tar"))
-        .unwrap_or(name);
-
-    name.to_string()
-}
-
-/// Collecte récursivement les archives EDIGEO
-fn collect_archives(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut archives = Vec::new();
-
-    if path.is_file() {
-        if path.extension().map_or(false, |ext| ext == "bz2") {
-            archives.push(path.to_path_buf());
-        }
-        return Ok(archives);
+fn sample(items: &[String]) -> String {
+    let mut text = items.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+    if items.len() > 8 {
+        text.push_str(", …");
     }
-
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let entry_path = entry.path();
-
-        if entry_path.is_dir() {
-            archives.extend(collect_archives(&entry_path)?);
-        } else if entry_path.extension().map_or(false, |ext| ext == "bz2") {
-            archives.push(entry_path);
-        }
-    }
-
-    Ok(archives)
-}
-
-/// Calcule le checksum blake3 d'un fichier
-fn compute_file_checksum(path: &Path) -> Result<String> {
-    use std::fs::File;
-    use std::io::Read;
-
-    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 65536]; // 64KB buffer
-
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..bytes_read]);
-    }
-
-    Ok(hasher.finalize().to_hex().to_string())
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
-    fn test_validate_date_format_valid() {
-        assert!(validate_date_format("2024-01").is_ok());
-        assert!(validate_date_format("2024-04").is_ok());
-        assert!(validate_date_format("2024-12").is_ok());
-        assert!(validate_date_format("2025-07").is_ok());
+    fn command_line_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     #[test]
-    fn test_validate_date_format_invalid() {
-        assert!(validate_date_format("2024").is_err());
-        assert!(validate_date_format("2024-1").is_err());
-        assert!(validate_date_format("2024-001").is_err());
-        assert!(validate_date_format("24-01").is_err());
-        assert!(validate_date_format("2024/01").is_err());
-        assert!(validate_date_format("").is_err());
+    fn import_is_the_default_command() {
+        let cli = Cli::try_parse_from([
+            "cadastre-pg",
+            "-q",
+            "--path",
+            "x",
+            "--date",
+            "2025-01",
+            "--complet",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none() && cli.quiet && cli.import.complet);
+        assert_eq!(cli.import.schema, "cadastre");
+        assert!(Cli::try_parse_from(["cadastre-pg", "--path", "x"]).is_err());
+        assert!(Cli::try_parse_from(["cadastre-pg"]).is_err());
     }
 
     #[test]
-    fn test_validate_date_format_invalid_month() {
-        assert!(validate_date_format("2024-00").is_err());
-        assert!(validate_date_format("2024-13").is_err());
-        assert!(validate_date_format("2024-99").is_err());
-    }
-
-    #[test]
-    fn test_validate_date_format_year_range() {
-        assert!(validate_date_format("1899-01").is_err());
-        assert!(validate_date_format("2101-01").is_err());
-        assert!(validate_date_format("1900-01").is_ok());
-        assert!(validate_date_format("2100-12").is_ok());
-    }
-
-    #[test]
-    fn test_get_archive_basename() {
-        use std::path::Path;
-
-        assert_eq!(
-            get_archive_basename(Path::new("edigeo-39001000AH01.tar.bz2")),
-            "edigeo-39001000AH01"
+    fn import_options_before_a_subcommand_are_refused() {
+        let export = ["to-geojson", "--path", "x", "--output", "y"];
+        let with = |before: &[&'static str]| {
+            let args: Vec<&str> = ["cadastre-pg"]
+                .into_iter()
+                .chain(before.iter().copied())
+                .chain(export)
+                .collect();
+            Cli::try_from_args(args)
+        };
+        // Sans cela, « --srid 4326 » serait accepté puis ignoré
+        let error = with(&["--srid", "4326"]).err().unwrap().to_string();
+        assert!(
+            error.contains("--srid") && error.contains("to-geojson"),
+            "{error}"
         );
-        assert_eq!(
-            get_archive_basename(Path::new("/path/to/archive.bz2")),
-            "archive"
-        );
-        assert_eq!(get_archive_basename(Path::new("file.tar")), "file");
-        assert_eq!(
-            get_archive_basename(Path::new("noextension")),
-            "noextension"
-        );
+        assert!(with(&["--schema", "x", "--complet"]).is_err());
+        // Les options globales restent permises des deux côtés
+        assert!(with(&["-v"]).is_ok());
+        assert!(with(&[]).is_ok());
+        // Après le nom de la sous-commande, ce sont les siennes
+        let cli = Cli::try_from_args(
+            ["cadastre-pg"]
+                .into_iter()
+                .chain(export)
+                .chain(["--srid", "4326", "--jobs", "2"]),
+        )
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::ToGeojson {
+                srid: Some(4326),
+                jobs: Some(2),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn export_checks_its_options_before_writing_anything() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../edigeo/tests/fixtures");
+        let output =
+            std::env::temp_dir().join(format!("cadastre-pg-export-{}", std::process::id()));
+        let run = |path: &std::path::Path, srid, precision| {
+            export(
+                path,
+                &output,
+                ExportOptions { srid, precision },
+                Some(2),
+                true,
+            )
+            .map_err(|error| format!("{error:#}"))
+        };
+        // Deux millésimes de la même feuille s'écriraient au même endroit
+        assert!(run(&fixtures, None, None).unwrap_err().contains("même nom"));
+        assert!(run(&fixtures.join("2024-01"), None, Some(16))
+            .unwrap_err()
+            .contains("15"));
+        assert!(run(&fixtures.join("2024-01"), Some(9999), None)
+            .unwrap_err()
+            .contains("--srid"));
+        assert!(!output.exists());
+
+        assert!(run(&fixtures.join("2024-01"), Some(4326), None).is_ok());
+        let written = std::fs::read_dir(&output).unwrap().count();
+        std::fs::remove_dir_all(&output).unwrap();
+        assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn global_flags_work_on_both_sides_of_the_subcommand() {
+        for args in [
+            [
+                "cadastre-pg",
+                "-q",
+                "to-geojson",
+                "--path",
+                "x",
+                "--output",
+                "y",
+            ],
+            [
+                "cadastre-pg",
+                "to-geojson",
+                "-q",
+                "--path",
+                "x",
+                "--output",
+                "y",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.quiet && cli.command.is_some());
+        }
+    }
+
+    #[test]
+    fn invalid_options_are_rejected_before_connecting() {
+        let options = |extra: &[&str]| {
+            let mut args = vec!["cadastre-pg", "--path", "x", "--date", "2025-01"];
+            args.extend(extra);
+            Cli::try_parse_from(args).unwrap().import.into_options()
+        };
+        assert!(options(&[]).is_ok());
+        assert!(options(&["--ssl", "requier"]).is_err());
+        assert!(options(&["--config", "inexistant.json"]).is_err());
+        let bad_date = Cli::try_parse_from(["cadastre-pg", "--path", "x", "--date", "2025"])
+            .unwrap()
+            .import
+            .into_options();
+        assert!(bad_date.is_err());
     }
 }

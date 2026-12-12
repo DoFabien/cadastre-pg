@@ -1,11 +1,12 @@
-//! Parser pour les fichiers GEO (projection)
-
-use memchr::memmem;
+//! Parser pour les fichiers GEO (système de coordonnées)
 
 use crate::types::Projection;
 use crate::EdigeoError;
 
-/// Mapping des projections EDIGEO vers EPSG
+/// Correspondance entre les codes de projection EDIGEO et les codes EPSG.
+///
+/// Les codes marqués « historique » ne sont plus produits par la DGFiP mais
+/// restent reconnus pour d'anciens millésimes.
 const PROJECTIONS: &[(&str, u32)] = &[
     ("LAMB93", 2154),
     ("RGF93CC42", 3942),
@@ -17,100 +18,76 @@ const PROJECTIONS: &[(&str, u32)] = &[
     ("RGF93CC48", 3948),
     ("RGF93CC49", 3949),
     ("RGF93CC50", 3950),
+    // Antilles (Guadeloupe, Martinique, Saint-Martin, Saint-Barthélemy)
+    ("RGAF09UTM20", 5490),
+    // Guyane
+    ("RGFG95UTM22", 2972),
+    // La Réunion
+    ("RGR92UTM40S", 2975),
+    // Mayotte
+    ("RGM04UTM38S", 4471),
+    // Saint-Pierre-et-Miquelon
+    ("RGSPM06U21", 4467),
+    // Historique
     ("GUAD48UTM20", 2970),
     ("MART38UTM20", 2973),
-    ("RGFG95UTM22", 2972),
     ("RGR92UTM", 2975),
-    ("RGM04", 32738),
+    ("RGM04", 4471),
 ];
 
-/// Parse un fichier GEO pour extraire la projection
+/// Parse un fichier GEO pour en extraire la projection (champ `RELSA`)
 pub fn parse(data: &[u8]) -> Result<Projection, EdigeoError> {
-    // Convertir en string pour le parsing
     let content = String::from_utf8_lossy(data);
 
-    // Rechercher le pattern RELSA qui contient le code projection
-    let finder = memmem::Finder::new(b"RELSA");
+    let code = content
+        .lines()
+        .find(|line| line.starts_with("REL"))
+        .and_then(|line| line.split_once(':'))
+        .map(|(_, value)| value.trim())
+        .ok_or_else(|| {
+            EdigeoError::UnknownProjection("champ RELSA absent du fichier GEO".to_string())
+        })?;
 
-    if let Some(pos) = finder.find(data) {
-        let start = pos + 5;
-        if let Some(colon_offset) = data[start..].iter().position(|&b| b == b':') {
-            let value_start = start + colon_offset + 1;
-            let value_end = data[value_start..]
-                .iter()
-                .position(|&b| b == b'\r' || b == b'\n')
-                .map(|p| value_start + p)
-                .unwrap_or(data.len());
-
-            let proj_code = std::str::from_utf8(&data[value_start..value_end])
-                .unwrap_or("")
-                .trim();
-
-            // Chercher dans le mapping
-            for &(name, epsg) in PROJECTIONS {
-                if proj_code.eq_ignore_ascii_case(name) {
-                    return Ok(Projection { epsg, name });
-                }
-            }
-
-            // Projection non reconnue
-            return Err(EdigeoError::UnknownProjection(proj_code.to_string()));
-        }
-    }
-
-    // Chercher aussi dans les lignes complètes (fallback strict)
-    for line in content.lines() {
-        // Chercher uniquement les lignes contenant un code projection connu
-        for &(name, epsg) in PROJECTIONS {
-            // Match strict: le nom doit être un mot complet
-            if line.contains(name) && !line.contains(&format!("{}X", name)) {
-                return Ok(Projection { epsg, name });
-            }
-        }
-    }
-
-    // AC3: erreur explicite si projection non trouvée
-    Err(EdigeoError::UnknownProjection(
-        "No projection found in GEO file".to_string(),
-    ))
+    PROJECTIONS
+        .iter()
+        .find(|(name, _)| code.eq_ignore_ascii_case(name))
+        .map(|&(name, epsg)| Projection { epsg, name })
+        .ok_or_else(|| EdigeoError::UnknownProjection(code.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_lamb93() {
-        let data = b"RELSACC:LAMB93\r\n";
-        let result = parse(data).unwrap();
-        assert_eq!(result.epsg, 2154);
-        assert_eq!(result.name, "LAMB93");
+    fn epsg(code: &str) -> Result<u32, EdigeoError> {
+        let data = format!(
+            "BOMT 12:X.GEO\r\nRTYSA03:GEO\r\nRELSA{:02}:{}\r\n",
+            code.len(),
+            code
+        );
+        parse(data.as_bytes()).map(|p| p.epsg)
     }
 
     #[test]
-    fn test_parse_rgf93cc46() {
-        let data = b"RELSACC:RGF93CC46\r\n";
-        let result = parse(data).unwrap();
-        assert_eq!(result.epsg, 3946);
+    fn metropole() {
+        assert_eq!(epsg("LAMB93").unwrap(), 2154);
+        assert_eq!(epsg("RGF93CC46").unwrap(), 3946);
     }
 
     #[test]
-    fn test_parse_unknown_projection_returns_error() {
-        let data = b"RELSACC:UNKNOWN_PROJ\r\n";
-        let result = parse(data);
-        assert!(result.is_err());
-        match result {
-            Err(EdigeoError::UnknownProjection(msg)) => {
-                assert!(msg.contains("UNKNOWN_PROJ"));
-            }
-            _ => panic!("Expected UnknownProjection error"),
-        }
+    fn outre_mer_codes_produced_by_dgfip() {
+        assert_eq!(epsg("RGAF09UTM20").unwrap(), 5490);
+        assert_eq!(epsg("RGFG95UTM22").unwrap(), 2972);
+        assert_eq!(epsg("RGR92UTM40S").unwrap(), 2975);
+        assert_eq!(epsg("RGM04UTM38S").unwrap(), 4471);
     }
 
     #[test]
-    fn test_parse_empty_geo_returns_error() {
-        let data = b"Some random content without RELSA\r\n";
-        let result = parse(data);
-        assert!(result.is_err());
+    fn unknown_projection_is_an_error() {
+        assert!(matches!(
+            epsg("UNKNOWN_PROJ"),
+            Err(EdigeoError::UnknownProjection(msg)) if msg == "UNKNOWN_PROJ"
+        ));
+        assert!(parse(b"rien d'utile\r\n").is_err());
     }
 }

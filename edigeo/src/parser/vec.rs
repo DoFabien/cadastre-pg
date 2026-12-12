@@ -1,13 +1,22 @@
 //! Parser pour les fichiers VEC (données vectorielles)
+//!
+//! Un fichier VEC est une suite de blocs `RTYSA03:<type>` :
+//!
+//! - `PNO` : nœud (point), `PAR` : arc (polyligne), `PFE` : face ;
+//! - `FEA` : objet métier (parcelle, bâtiment…) avec ses attributs ;
+//! - `LNK` : relation. Les relations `REL` rattachent les primitives entre elles
+//!   (arc ↔ face) et aux objets (objet → faces / arcs / nœuds) ; les relations
+//!   `ASS` associent des objets entre eux (bâtiment ↔ parcelle…).
+//!
+//! Tout est conservé dans l'ordre du fichier : le résultat ne dépend jamais de
+//! l'ordre d'itération d'une table de hachage.
 
 use std::collections::HashMap;
 
-use memchr::memmem;
+use geo::Coord;
 
-use crate::EdigeoError;
-
-/// Référence vers une autre entité
-#[derive(Debug, Clone, Default)]
+/// Référence vers une autre entité (`SID;GID;RTY;RID`)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reference {
     pub sid: String,
     pub gid: String,
@@ -15,427 +24,264 @@ pub struct Reference {
     pub rid: String,
 }
 
-/// Point (noeud)
+/// Objet métier brut (bloc `FEA`)
 #[derive(Debug, Clone)]
-pub struct Point {
+pub struct RawFeature {
+    /// Identifiant interne EDIGEO (`Objet_123`)
     pub id: String,
-    pub coords: Vec<(f64, f64)>,
-    pub scp: Option<Reference>,
-}
-
-/// Arc (segment de ligne)
-#[derive(Debug, Clone)]
-pub struct Arc {
-    pub id: String,
-    pub coords: Vec<(f64, f64)>,
-    pub scp: Option<Reference>,
-}
-
-/// Face (surface)
-#[derive(Debug, Clone)]
-pub struct Face {
-    pub id: String,
-    pub scp: Option<Reference>,
-    pub arcs: Vec<Arc>,
-}
-
-/// Feature (objet métier)
-#[derive(Debug, Clone)]
-pub struct Feature {
-    pub id: String,
-    pub scp: Option<Reference>,
+    /// Type d'objet (`PARCELLE_id`, `BATIMENT_id`…)
+    pub feature_type: String,
+    /// Attributs, clé sans le suffixe `_id` (`IDU`, `TEX`, `SUPF`…)
     pub attributes: HashMap<String, String>,
+    /// Identifiant du bloc qualité associé (fichier QAL)
     pub qap: Option<String>,
 }
 
-/// Link (relation)
+/// Relation de composition objet → primitives géométriques
+#[derive(Debug, Clone, Default)]
+pub struct GeometryLink {
+    pub feature_id: String,
+    pub faces: Vec<String>,
+    pub arcs: Vec<String>,
+    pub nodes: Vec<String>,
+}
+
+/// Relation sémantique entre objets (bloc `LNK` de type `ASS`)
 #[derive(Debug, Clone)]
-pub struct Link {
-    pub id: String,
-    pub scp: Option<Reference>,
-    pub ftp: Vec<Reference>,
+pub struct Association {
+    /// Nom de la relation (`BATIMENT_PARCELLE`, `NUMVOIE_PARCELLE`…)
+    pub kind: String,
+    /// Identifiants internes des objets liés, dans l'ordre du fichier
+    pub members: Vec<String>,
 }
 
 /// Résultat du parsing d'un fichier VEC
 #[derive(Debug, Default)]
 pub struct ParsedVec {
-    pub pno: HashMap<String, Point>,
-    pub par: HashMap<String, Arc>,
-    pub pfe: HashMap<String, Face>,
-    pub fea: HashMap<String, Feature>,
-    pub lnk: HashMap<String, Link>,
+    /// Nœuds : identifiant → coordonnées
+    pub nodes: HashMap<String, Vec<Coord>>,
+    /// Arcs : identifiant → coordonnées
+    pub arcs: HashMap<String, Vec<Coord>>,
+    /// Faces : identifiant → arcs qui la bordent (une entrée par relation
+    /// gauche/droite : un arc cité deux fois est intérieur à la face)
+    pub face_arcs: HashMap<String, Vec<String>>,
+    /// Objets, dans l'ordre du fichier
+    pub features: Vec<RawFeature>,
+    /// Liens objet → géométrie, dans l'ordre du fichier
+    pub geometry_links: Vec<GeometryLink>,
+    /// Associations entre objets, dans l'ordre du fichier
+    pub associations: Vec<Association>,
 }
 
 /// Parse un fichier VEC décodé
-pub fn parse(content: &str) -> Result<ParsedVec, EdigeoError> {
+pub fn parse(content: &str) -> ParsedVec {
     let mut result = ParsedVec::default();
 
-    // Itérer sur les blocs RTYSA03: sans collecter (lazy)
     for block in content.split("RTYSA03:").skip(1) {
-        // Parser le bloc directement avec un itérateur de lignes
-        let mut lines_iter = block.lines();
-
-        let Some(first_line) = lines_iter.next() else {
+        let mut lines = block.lines();
+        let Some(block_type) = lines.next().map(str::trim) else {
             continue;
         };
-        let block_type = first_line.trim();
-
-        // L'ID est sur la ligne 2, format RIDSA..:id
-        let id = extract_id_from_iter(lines_iter.clone());
-        if id.is_empty() {
-            continue;
-        }
-
-        // Collecter les lignes seulement pour le parsing du bloc
-        // (nécessaire car les parsers ont besoin d'un accès aléatoire)
-        let lines: Vec<&str> = std::iter::once(first_line).chain(lines_iter).collect();
 
         match block_type {
             "PNO" => {
-                if let Ok(pno) = parse_pno(&lines, &id) {
-                    result.pno.insert(id, pno);
+                if let Some((id, coords)) = parse_primitive(lines) {
+                    result.nodes.insert(id, coords);
                 }
             }
             "PAR" => {
-                if let Ok(par) = parse_par(&lines, &id) {
-                    result.par.insert(id, par);
+                if let Some((id, coords)) = parse_primitive(lines) {
+                    result.arcs.insert(id, coords);
                 }
             }
             "PFE" => {
-                if let Ok(pfe) = parse_pfe(&lines, &id) {
-                    result.pfe.insert(id, pfe);
+                if let Some(id) = parse_id(lines) {
+                    result.face_arcs.entry(id).or_default();
                 }
             }
             "FEA" => {
-                if let Ok(fea) = parse_fea(&lines, &id) {
-                    result.fea.insert(id, fea);
+                if let Some(feature) = parse_feature(lines) {
+                    result.features.push(feature);
                 }
             }
-            "LNK" => {
-                if let Ok(lnk) = parse_lnk(&lines, &id) {
-                    result.lnk.insert(id, lnk);
-                }
-            }
+            "LNK" => parse_link(lines, &mut result),
             _ => {}
         }
     }
 
-    // Associer les arcs aux faces via les LNK
-    associate_arcs_to_faces(&mut result);
-
-    Ok(result)
+    result
 }
 
-/// Extrait l'ID d'un bloc (format RIDSA..:id)
-fn extract_id(lines: &[&str]) -> String {
-    for line in lines.iter().skip(1) {
-        if line.starts_with("RIDSA") || line.starts_with("RID") {
-            if let Some(pos) = line.find(':') {
-                return line[pos + 1..].trim().to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-/// Extrait l'ID depuis un itérateur de lignes (version optimisée)
-fn extract_id_from_iter<'a>(lines: impl Iterator<Item = &'a str>) -> String {
-    for line in lines {
-        if line.starts_with("RIDSA") || line.starts_with("RID") {
-            if let Some(pos) = line.find(':') {
-                return line[pos + 1..].trim().to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-/// Parse une référence (SCP, FTP, QAP, etc.)
-/// Format: SID;GID;RTY;RID
-/// Optimisé pour éviter les allocations du Vec
+/// Sépare une ligne `CLEXX NN:valeur` en (clé sur 3 caractères, valeur)
 #[inline]
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let colon = line.find(':')?;
+    let key = line.get(..3)?;
+    Some((key, line[colon + 1..].trim()))
+}
+
+/// Parse une référence `SID;GID;RTY;RID`
 fn parse_reference(value: &str) -> Reference {
-    let mut parts = value.splitn(5, ';'); // Max 4 parties + reste
+    let mut parts = value.splitn(4, ';');
+    let mut next = || parts.next().unwrap_or("").trim().to_string();
     Reference {
-        sid: parts.next().unwrap_or("").to_string(),
-        gid: parts.next().unwrap_or("").to_string(),
-        rty: parts.next().unwrap_or("").to_string(),
-        rid: parts.next().unwrap_or("").to_string(),
+        sid: next(),
+        gid: next(),
+        rty: next(),
+        rid: next(),
     }
 }
 
-/// Parse des coordonnées au format EDIGEO: +X;+Y; ou +X;+Y
-/// Optimisé pour éviter les allocations
+/// Parse des coordonnées `+X;+Y;` (le `;` final est optionnel)
 #[inline]
-fn parse_coords(value: &str) -> Option<(f64, f64)> {
-    // Format: +881824.53;+6663821.17; (avec trailing ;)
-    // Utiliser find au lieu de split().collect()
-    let semicolon_pos = value.find(';')?;
-
-    let x_str = value[..semicolon_pos].trim().trim_start_matches('+');
-    let rest = &value[semicolon_pos + 1..];
-
-    // Trouver la fin de Y (soit le prochain ; soit la fin)
-    let y_end = rest.find(';').unwrap_or(rest.len());
-    let y_str = rest[..y_end].trim().trim_start_matches('+');
-
-    let x = fast_parse_f64(x_str)?;
-    let y = fast_parse_f64(y_str)?;
-    Some((x, y))
+fn parse_coord(value: &str) -> Option<Coord> {
+    let mut parts = value.split(';');
+    let x: f64 = parts.next()?.trim().parse().ok()?;
+    let y: f64 = parts.next()?.trim().parse().ok()?;
+    (x.is_finite() && y.is_finite()).then_some(Coord { x, y })
 }
 
-/// Parse f64 optimisé pour les coordonnées EDIGEO (format simple: digits.digits)
-/// Utilise fast-float pour un parsing 4-10x plus rapide que std::parse
-#[inline]
-fn fast_parse_f64(s: &str) -> Option<f64> {
-    fast_float::parse(s).ok()
-}
-
-/// Extrait la clé d'une ligne (premiers caractères jusqu'à ce qu'on trouve un modèle)
-fn extract_key(line: &str) -> &str {
-    // Les clés sont des patterns comme SCPCP, CORCC, ATPCP, ATVST, etc.
-    // On veut extraire juste les 3 premiers caractères pour le matching
-    if line.len() >= 3 {
-        &line[..3]
-    } else {
-        line
-    }
-}
-
-/// Extrait la valeur après ':'
-fn extract_value(line: &str) -> Option<&str> {
-    line.find(':').map(|pos| line[pos + 1..].trim())
-}
-
-/// Parse un bloc PNO (point)
-fn parse_pno(lines: &[&str], id: &str) -> Result<Point, EdigeoError> {
-    let mut pno = Point {
-        id: id.to_string(),
-        coords: Vec::new(),
-        scp: None,
-    };
-
-    for line in lines.iter().skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-
-        let key = extract_key(line);
-        let Some(value) = extract_value(line) else {
-            continue;
-        };
-
-        match key {
-            "SCP" => pno.scp = Some(parse_reference(value)),
-            "COR" => {
-                if let Some(coord) = parse_coords(value) {
-                    pno.coords.push(coord);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(pno)
-}
-
-/// Parse un bloc PAR (arc)
-fn parse_par(lines: &[&str], id: &str) -> Result<Arc, EdigeoError> {
-    let mut par = Arc {
-        id: id.to_string(),
-        coords: Vec::new(),
-        scp: None,
-    };
-
-    for line in lines.iter().skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-
-        let key = extract_key(line);
-        let Some(value) = extract_value(line) else {
-            continue;
-        };
-
-        match key {
-            "SCP" => par.scp = Some(parse_reference(value)),
-            "COR" => {
-                if let Some(coord) = parse_coords(value) {
-                    par.coords.push(coord);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(par)
-}
-
-/// Parse un bloc PFE (face)
-fn parse_pfe(lines: &[&str], id: &str) -> Result<Face, EdigeoError> {
-    let mut pfe = Face {
-        id: id.to_string(),
-        scp: None,
-        arcs: Vec::new(),
-    };
-
-    for line in lines.iter().skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-
-        let key = extract_key(line);
-        let Some(value) = extract_value(line) else {
-            continue;
-        };
-
-        if key == "SCP" {
-            pfe.scp = Some(parse_reference(value));
-        }
-    }
-
-    Ok(pfe)
-}
-
-/// Parse un bloc FEA (feature)
-fn parse_fea(lines: &[&str], id: &str) -> Result<Feature, EdigeoError> {
-    let mut fea = Feature {
-        id: id.to_string(),
-        scp: None,
-        attributes: HashMap::new(),
-        qap: None,
-    };
-
-    let mut current_attr_key: Option<String> = None;
-
-    for line in lines.iter().skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-
-        let key = extract_key(line);
-        let Some(value) = extract_value(line) else {
-            continue;
-        };
-
-        match key {
-            "SCP" => fea.scp = Some(parse_reference(value)),
-            "ATP" => {
-                // ATPCP - référence d'attribut
-                let reference = parse_reference(value);
-                // Extraire le nom de l'attribut depuis RID (ex: TEX2_id -> TEX2, IDU_id -> IDU)
-                current_attr_key = Some(reference.rid.trim_end_matches("_id").to_string());
-            }
-            "TEX" => {
-                // TEXT - indication d'encodage, on l'ignore mais on garde current_attr_key
-                // La valeur viendra dans le prochain ATV
-            }
-            "ATV" => {
-                // ATVST, ATVSA, ATVSR - valeur d'attribut
-                if let Some(attr_key) = current_attr_key.take() {
-                    fea.attributes.insert(attr_key, value.to_string());
-                }
-            }
-            "QAP" => {
-                // QAPCP - référence qualité
-                let reference = parse_reference(value);
-                fea.qap = Some(reference.rid);
-            }
-            _ => {}
-        }
-    }
-
-    Ok(fea)
-}
-
-/// Parse un bloc LNK (link)
-fn parse_lnk(lines: &[&str], id: &str) -> Result<Link, EdigeoError> {
-    let mut lnk = Link {
-        id: id.to_string(),
-        scp: None,
-        ftp: Vec::new(),
-    };
-
-    for line in lines.iter().skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-
-        let key = extract_key(line);
-        let Some(value) = extract_value(line) else {
-            continue;
-        };
-
-        match key {
-            "SCP" => lnk.scp = Some(parse_reference(value)),
-            "FTP" => lnk.ftp.push(parse_reference(value)),
-            _ => {}
-        }
-    }
-
-    Ok(lnk)
-}
-
-/// Associe les arcs aux faces via les relations LNK
-fn associate_arcs_to_faces(result: &mut ParsedVec) {
-    // Collecter les associations arc->face
-    let mut associations: Vec<(String, String)> = Vec::new();
-
-    for lnk in result.lnk.values() {
-        if let Some(ref scp) = lnk.scp {
-            // Les relations de composition face-arc
-            if scp.rid.contains("RCO_FAC") {
-                let arc_ref = lnk.ftp.iter().find(|r| r.rty == "PAR");
-                let face_ref = lnk.ftp.iter().find(|r| r.rty == "PFE");
-
-                if let (Some(arc_ref), Some(face_ref)) = (arc_ref, face_ref) {
-                    associations.push((face_ref.rid.clone(), arc_ref.rid.clone()));
-                }
-            }
-        }
-    }
-
-    // Appliquer les associations
-    for (face_id, arc_id) in associations {
-        if let Some(arc) = result.par.get(&arc_id) {
-            if let Some(face) = result.pfe.get_mut(&face_id) {
-                face.arcs.push(arc.clone());
-            }
-        }
-    }
-}
-
-/// Parse rapide avec SIMD pour trouver le type d'une feature
-pub fn find_feature_type(content: &[u8], feature_id: &str) -> Option<String> {
-    let finder = memmem::Finder::new(feature_id.as_bytes());
-
-    if let Some(pos) = finder.find(content) {
-        // Chercher SCPCP après cette position
-        let search_start = pos;
-        let search_end = (pos + 500).min(content.len());
-        let slice = &content[search_start..search_end];
-
-        if let Some(scp_pos) = memmem::find(slice, b"SCPCP") {
-            let line_start = scp_pos;
-            let line_end = slice[line_start..]
-                .iter()
-                .position(|&b| b == b'\r' || b == b'\n')
-                .map(|p| line_start + p)
-                .unwrap_or(slice.len());
-
-            if let Ok(line) = std::str::from_utf8(&slice[line_start..line_end]) {
-                if let Some(colon_pos) = line.find(':') {
-                    let value = &line[colon_pos + 1..];
-                    let parts: Vec<&str> = value.split(';').collect();
-                    if let Some(rid) = parts.get(3) {
-                        // Conserver le type tel quel (ex: PARCELLE_id) pour compat config
-                        return Some((*rid).to_string());
-                    }
-                }
-            }
+fn parse_id<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    for line in lines {
+        if let Some(("RID", value)) = split_line(line) {
+            let id = value.trim();
+            return (!id.is_empty()).then(|| id.to_string());
         }
     }
     None
+}
+
+/// Parse un bloc PNO ou PAR : identifiant + coordonnées.
+///
+/// Une coordonnée illisible invalide toute la primitive : en sauter le point
+/// relierait le précédent au suivant, donc inventerait un tracé. Les objets qui
+/// s'appuient dessus sont alors signalés sans géométrie.
+fn parse_primitive<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(String, Vec<Coord>)> {
+    let mut id = None;
+    let mut coords = Vec::new();
+    let mut readable = true;
+
+    for line in lines {
+        match split_line(line) {
+            Some(("RID", value)) => id = Some(value.trim().to_string()),
+            Some(("COR", value)) => match parse_coord(value) {
+                Some(coord) => coords.push(coord),
+                None => readable = false,
+            },
+            _ => {}
+        }
+    }
+
+    let id = id.filter(|id| !id.is_empty())?;
+    readable.then_some((id, coords))
+}
+
+/// Parse un bloc FEA
+fn parse_feature<'a>(lines: impl Iterator<Item = &'a str>) -> Option<RawFeature> {
+    let mut id = None;
+    let mut feature_type = None;
+    let mut attributes = HashMap::new();
+    let mut qap = None;
+    let mut pending_attribute: Option<String> = None;
+
+    for line in lines {
+        let Some((key, value)) = split_line(line) else {
+            continue;
+        };
+
+        match key {
+            "RID" => id = Some(value.trim().to_string()),
+            "SCP" => feature_type = Some(parse_reference(value).rid),
+            "ATP" => {
+                // Un attribut annoncé sans valeur est conservé vide
+                if let Some(previous) = pending_attribute.take() {
+                    attributes.entry(previous).or_insert_with(String::new);
+                }
+                let rid = parse_reference(value).rid;
+                let name = rid.strip_suffix("_id").unwrap_or(&rid).to_string();
+                pending_attribute = Some(name);
+            }
+            "ATV" => {
+                if let Some(name) = pending_attribute.take() {
+                    attributes.insert(name, value.to_string());
+                }
+            }
+            "QAP" => qap = Some(parse_reference(value).rid),
+            // `TEXT` précise l'encodage de la valeur qui suit : déjà géré au décodage
+            _ => {}
+        }
+    }
+    if let Some(previous) = pending_attribute.take() {
+        attributes.entry(previous).or_insert_with(String::new);
+    }
+
+    Some(RawFeature {
+        id: id.filter(|id| !id.is_empty())?,
+        feature_type: feature_type.filter(|t| !t.is_empty())?,
+        attributes,
+        qap,
+    })
+}
+
+/// Parse un bloc LNK et le range selon sa nature
+fn parse_link<'a>(lines: impl Iterator<Item = &'a str>, result: &mut ParsedVec) {
+    let mut scp: Option<Reference> = None;
+    let mut members: Vec<Reference> = Vec::new();
+
+    for line in lines {
+        match split_line(line) {
+            Some(("SCP", value)) => scp = Some(parse_reference(value)),
+            Some(("FTP", value)) => members.push(parse_reference(value)),
+            _ => {}
+        }
+    }
+
+    let Some(scp) = scp else { return };
+
+    match scp.rty.as_str() {
+        "ASS" => {
+            if members.len() >= 2 && members.iter().all(|m| m.rty == "FEA") {
+                result.associations.push(Association {
+                    kind: scp.rid,
+                    members: members.into_iter().map(|m| m.rid).collect(),
+                });
+            }
+        }
+        "REL" => {
+            if scp.rid.starts_with("ID_S_RCO_FAC") {
+                // Arc ↔ face (face à gauche ou à droite de l'arc)
+                let arc = members.iter().find(|m| m.rty == "PAR");
+                let face = members.iter().find(|m| m.rty == "PFE");
+                if let (Some(arc), Some(face)) = (arc, face) {
+                    result
+                        .face_arcs
+                        .entry(face.rid.clone())
+                        .or_default()
+                        .push(arc.rid.clone());
+                }
+            } else if let Some(feature) = members.iter().find(|m| m.rty == "FEA") {
+                // Objet → primitives géométriques
+                let mut link = GeometryLink {
+                    feature_id: feature.rid.clone(),
+                    ..Default::default()
+                };
+                for member in &members {
+                    match member.rty.as_str() {
+                        "PFE" => link.faces.push(member.rid.clone()),
+                        "PAR" => link.arcs.push(member.rid.clone()),
+                        "PNO" => link.nodes.push(member.rid.clone()),
+                        _ => {}
+                    }
+                }
+                if !(link.faces.is_empty() && link.arcs.is_empty() && link.nodes.is_empty()) {
+                    result.geometry_links.push(link);
+                }
+            }
+            // Les relations arc ↔ nœud (ID_S_RCO_NOD_*) ne sont pas nécessaires :
+            // les arcs portent déjà toutes leurs coordonnées.
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -443,7 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_reference() {
+    fn parse_reference_splits_four_parts() {
         let reference = parse_reference("EDAB01;SeSD;PGE;Noeud_123");
         assert_eq!(reference.sid, "EDAB01");
         assert_eq!(reference.gid, "SeSD");
@@ -452,27 +298,57 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_coords() {
-        let coords = parse_coords("+881824.53;+6663821.17;");
-        assert!(coords.is_some());
-        let (x, y) = coords.unwrap();
-        assert!((x - 881824.53).abs() < 0.01);
-        assert!((y - 6663821.17).abs() < 0.01);
+    fn primitive_with_an_unreadable_coordinate_is_discarded() {
+        let block = "RIDSA05:Arc_1\r\nCORCC24:+0.00;+0.00;\r\nCORCC24:+1.00;abc;\r\nCORCC24:+2.00;+0.00;\r\n";
+        assert!(parse_primitive(block.lines()).is_none());
+        let block = "RIDSA05:Arc_1\r\nCORCC24:+0.00;+0.00;\r\nCORCC24:+2.00;+0.00;\r\n";
+        assert_eq!(parse_primitive(block.lines()).unwrap().1.len(), 2);
     }
 
     #[test]
-    fn test_parse_coords_no_plus() {
-        let coords = parse_coords("881824.53;6663821.17");
-        assert!(coords.is_some());
-        let (x, y) = coords.unwrap();
-        assert!((x - 881824.53).abs() < 0.01);
-        assert!((y - 6663821.17).abs() < 0.01);
+    fn parse_coord_accepts_sign_and_trailing_separator() {
+        let c = parse_coord("+881824.53;+6663821.17;").unwrap();
+        assert_eq!((c.x, c.y), (881824.53, 6663821.17));
+        let c = parse_coord("881824.53;-6663821.17").unwrap();
+        assert_eq!((c.x, c.y), (881824.53, -6663821.17));
+        assert!(parse_coord("abc;1").is_none());
+        assert!(parse_coord("12").is_none());
     }
 
+    const SAMPLE: &str = "BOMT 12:X.VEC\r\n\r\n\
+RTYSA03:PAR\r\nRIDSA05:Arc_1\r\n\r\nSCPCP28:L;SeSD;PGE;ID_S_PRI_ARC\r\nCORCC24:+0.00;+0.00;\r\nCORCC24:+1.00;+0.00;\r\n\r\n\
+RTYSA03:PFE\r\nRIDSA06:Face_1\r\n\r\nSCPCP28:L;SeSD;PGE;ID_S_PRI_FAC\r\n\r\n\
+RTYSA03:LNK\r\nRIDSA03:L_1\r\n\r\nSCPCP33:L;SeSD;REL;ID_S_RCO_FAC_GCHE\r\nFTCSN01:2\r\nFTPCP20:L;SeTOP_1;PAR;Arc_1\r\nFTPCP21:L;SeTOP_1;PFE;Face_1\r\n\r\n\
+RTYSA03:FEA\r\nRIDSA07:Objet_1\r\n\r\nSCPCP27:L;SeSD;OBJ;PARCELLE_id\r\nATCSN01:3\r\n\
+ATPCP22:L;SeSD;ATT;TEX_id\r\nTEXT 06:8859-1\r\nATVST04:12:3\r\n\
+ATPCP22:L;SeSD;ATT;VIDE_id\r\n\
+ATPCP22:L;SeSD;ATT;IDU_id\r\nATVST12:001000AB0021\r\nQACSN01:1\r\nQAPCP33:L;SeQL;QUP;Actualite_Objet_1\r\n\r\n\
+RTYSA03:LNK\r\nRIDSA03:L_2\r\n\r\nSCPCP36:L;SeSD;REL;ID_S_RCO_PARCELLE_id\r\nFTCSN01:2\r\nFTPCP20:L;SeTOP_1;FEA;Objet_1\r\nFTPCP21:L;SeTOP_1;PFE;Face_1\r\n\r\n\
+RTYSA03:LNK\r\nRIDSA03:L_3\r\n\r\nSCPCP33:L;SeSD;ASS;BATIMENT_PARCELLE\r\nFTCSN01:2\r\nFTPCP20:L;SeSPA_1;FEA;Objet_9\r\nFTPCP21:L;SeTOP_1;FEA;Objet_1\r\n";
+
     #[test]
-    fn test_extract_id() {
-        let lines = vec!["PAR", "RIDSA11:Arc_1625270", "SCPCP28:..."];
-        let id = extract_id(&lines);
-        assert_eq!(id, "Arc_1625270");
+    fn parse_sample_block_structure() {
+        let parsed = parse(SAMPLE);
+
+        assert_eq!(parsed.arcs["Arc_1"].len(), 2);
+        assert_eq!(parsed.face_arcs["Face_1"], vec!["Arc_1".to_string()]);
+
+        assert_eq!(parsed.features.len(), 1);
+        let feature = &parsed.features[0];
+        assert_eq!(feature.id, "Objet_1");
+        assert_eq!(feature.feature_type, "PARCELLE_id");
+        // La valeur conserve les ':' qu'elle contient
+        assert_eq!(feature.attributes["TEX"], "12:3");
+        assert_eq!(feature.attributes["VIDE"], "");
+        assert_eq!(feature.attributes["IDU"], "001000AB0021");
+        assert_eq!(feature.qap.as_deref(), Some("Actualite_Objet_1"));
+
+        assert_eq!(parsed.geometry_links.len(), 1);
+        assert_eq!(parsed.geometry_links[0].feature_id, "Objet_1");
+        assert_eq!(parsed.geometry_links[0].faces, vec!["Face_1".to_string()]);
+
+        assert_eq!(parsed.associations.len(), 1);
+        assert_eq!(parsed.associations[0].kind, "BATIMENT_PARCELLE");
+        assert_eq!(parsed.associations[0].members, vec!["Objet_9", "Objet_1"]);
     }
 }
