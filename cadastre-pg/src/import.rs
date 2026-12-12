@@ -303,6 +303,10 @@ async fn import_locked(
     let layout = &options.layout;
     let schema = options.schema.as_str();
     let input_communes: Vec<String> = by_commune.keys().cloned().collect();
+    // Archives en échec dont le nom ne donne pas la commune : les seules à rendre
+    // incertaine l'absence d'une commune (les autres échecs sont rattachés à une
+    // commune présente dans les données, qui n'est donc pas « absente »)
+    let unattributed_failures = report.failures.len();
     let archive_count: usize = by_commune.values().map(Vec::len).sum();
 
     schema::prepare(
@@ -615,7 +619,7 @@ async fn import_locked(
     report.duration_secs = started.elapsed().as_secs_f64();
     let tx = client.transaction().await?;
     if !report.missing_communes.is_empty() {
-        if options.complete && report.failures.is_empty() {
+        if options.complete && unattributed_failures == 0 {
             let closed =
                 merge::close_communes(&tx, schema, layout, &report.missing_communes, options.date)
                     .await?;
@@ -625,8 +629,8 @@ async fn import_locked(
             report.missing_communes_closed = true;
         } else if options.complete {
             warn!(
-                "--complet ignoré : des archives sont en échec, impossible d'affirmer que les \
-                 {} communes absentes ont disparu",
+                "--complet ignoré : {unattributed_failures} archive(s) au nom non reconnu, \
+                 impossible d'affirmer que les {} communes absentes ont disparu",
                 report.missing_communes.len()
             );
         }

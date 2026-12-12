@@ -481,6 +481,51 @@ async fn a_failed_archive_leaves_its_commune_untouched() {
     );
 }
 
+/// Une archive défectueuse d'une commune présente ne rend pas incertaine
+/// l'absence d'une autre : `--complet` clôt quand même les communes absentes.
+/// Seule une archive dont le nom ne donne pas la commune l'en empêche.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "nécessite PostGIS (voir l'en-tête du fichier)"]
+async fn complete_closes_missing_communes_despite_failures_of_known_communes() {
+    let schema = "test_complet_echec";
+    let client = fresh(schema).await;
+    let workspace = Workspace::new("complet-echec");
+
+    workspace.copy("a", &format!("2024-01/{AB}"), AB);
+    workspace.copy("a", &format!("2024-01/{AC}"), AC);
+    workspace.copy("a", &format!("2024-01/{AC}"), "edigeo-39002000AC01.tar.bz2");
+    import(schema, workspace.dir("a"), "2024-01").await;
+    let current = |commune: &str| {
+        format!("SELECT count(*) FROM {schema}.edi_parcelles WHERE commune = '{commune}' AND valid_to IS NULL")
+    };
+    let kept = count(&client, &current("39001")).await;
+
+    // Millésime suivant : 39002 a disparu, une feuille de 39001 est défectueuse
+    workspace.copy("b", &format!("2024-01/{AB}"), AB);
+    std::fs::write(workspace.dir("b").join(AC), b"archive tronquee").unwrap();
+    let mut complete = options(schema, workspace.dir("b"), "2025-01");
+    complete.complete = true;
+    let report = run(&complete).await.unwrap();
+    assert!(!report.is_success());
+    assert_eq!(report.communes_not_updated, vec!["39001".to_string()]);
+    assert_eq!(report.missing_communes, vec!["39002".to_string()]);
+    assert!(report.missing_communes_closed);
+    assert_eq!(count(&client, &current("39002")).await, 0);
+    // 39001 reste dans son état précédent, rien n'y est clos
+    assert_eq!(count(&client, &current("39001")).await, kept);
+    assert_history_is_consistent(&client, schema, "edi_parcelles").await;
+
+    // Une archive au nom illisible pourrait être celle d'une commune « absente » :
+    // la clôture est alors refusée
+    let client = fresh(schema).await;
+    import(schema, workspace.dir("a"), "2024-01").await;
+    std::fs::write(workspace.dir("b").join("inconnu.tar.bz2"), b"x").unwrap();
+    let report = run(&complete).await.unwrap();
+    assert_eq!(report.missing_communes, vec!["39002".to_string()]);
+    assert!(!report.missing_communes_closed);
+    assert_eq!(count(&client, &current("39002")).await, 335);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "nécessite PostGIS (voir l'en-tête du fichier)"]
 async fn missing_communes_are_reported_then_closed_on_request() {
