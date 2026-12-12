@@ -261,8 +261,13 @@ Fichier JSON personnalisé :
 | 4467 | RGSPM06 / UTM 21N (Saint-Pierre-et-Miquelon) |
 | 4326 | WGS 84 |
 | 3857 | Pseudo-Mercator |
+| 2970 | Guadeloupe 1948 / UTM 20N (anciens millésimes) |
+| 2973 | Martinique 1938 / UTM 20N (anciens millésimes) |
+| 2969 | Fort Marigot / UTM 20N (anciens millésimes de Saint-Martin et Saint-Barthélemy) |
 
 Le système d'origine est lu dans chaque archive ; `--srid` choisit le système de sortie parmi cette liste. Pour un autre système, importer puis utiliser `ST_Transform` dans PostGIS.
+
+**Anciens millésimes des Antilles.** Jusqu'à leur passage en RGAF09, la Guadeloupe et la Martinique sont publiées en Guadeloupe 1948 et Martinique 1938. Ces systèmes sont convertis vers RGAF09 par les similitudes à 7 paramètres de l'EPSG (5492, 5491, 5493), celles qu'a appliquées la DGFiP : une parcelle inchangée entre 2017 et 2026 se superpose à 5 mm près (médiane), contre environ 60 cm avec la transformation directe vers WGS 84 que PROJ choisirait pour `ST_Transform(g, 4326)`. Le résultat est celui de `ST_Transform(ST_Transform(g, 5490), cible)`. Les archives de Saint-Martin et Saint-Barthélemy (communes 97127 et 97123) se déclarent en Guadeloupe 1948 alors que leurs coordonnées sont en Fort Marigot : elles sont lues en Fort Marigot, faute de quoi elles seraient décalées d'environ 670 m.
 
 ## Export GeoJSON
 

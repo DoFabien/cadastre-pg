@@ -12,22 +12,48 @@
 //! | 2975 | RGR92 / UTM 40S (La Réunion) |
 //! | 4471 | RGM04 / UTM 38S (Mayotte) |
 //! | 4467 | RGSPM06 / UTM 21N (Saint-Pierre-et-Miquelon) |
+//! | 2969 | Fort Marigot / UTM 20N (anciens millésimes, Saint-Martin et Saint-Barthélemy) |
+//! | 2970 | Guadeloupe 1948 / UTM 20N (anciens millésimes) |
+//! | 2973 | Martinique 1938 / UTM 20N (anciens millésimes) |
 //! | 4326 | WGS 84 (longitude, latitude en degrés) |
 //! | 3857 | WGS 84 / Pseudo-Mercator |
 //!
-//! Tous ces systèmes reposent sur des réalisations de l'ITRS : le passage de
-//! l'un à l'autre ne demande aucun changement de datum (c'est aussi ce que fait
-//! PROJ, à qui les résultats sont comparés dans les tests, écart < 0,1 mm).
+//! Hormis 2969, 2970 et 2973, ces systèmes reposent sur des réalisations de
+//! l'ITRS : le passage de l'un à l'autre ne demande aucun changement de datum
+//! (c'est aussi ce que fait PROJ). Les anciens systèmes des Antilles passent par
+//! RGAF09 avec une similitude à 7 paramètres (voir [`datum`]). Les résultats sont
+//! comparés à PROJ dans les tests (écart < 0,1 mm).
 //!
 //! Pour tout autre système, importer dans l'un de ceux-ci puis utiliser
 //! `ST_Transform` dans PostGIS.
 
+mod datum;
 mod lcc;
 mod tmerc;
 
 use anyhow::{bail, Result};
 use geo::{Coord, Geometry, MapCoords};
 
+use datum::{Datum, Helmert, INTERNATIONAL};
+
+/// Communes de Saint-Barthélemy et de Saint-Martin (codes de la Guadeloupe et
+/// codes actuels)
+const FORT_MARIGOT_COMMUNES: [&str; 4] = ["97123", "97127", "97701", "97801"];
+
+/// Système réel des coordonnées d'une archive.
+///
+/// Les anciens millésimes déclarent Saint-Martin et Saint-Barthélemy en
+/// Guadeloupe 1948 (EPSG:2970), mais leurs coordonnées sont en Fort Marigot
+/// (EPSG:2969) : lues en Guadeloupe 1948, les parcelles seraient décalées
+/// d'environ 670 m par rapport aux millésimes en RGAF09 ; lues en Fort Marigot,
+/// elles s'y superposent (1 cm à Saint-Barthélemy, 1,5 m à Saint-Martin, en
+/// médiane, sur les parcelles inchangées entre 2017 et 2026).
+pub fn source_epsg(declared: u32, commune: Option<&str>) -> u32 {
+    match commune {
+        Some(c) if declared == 2970 && FORT_MARIGOT_COMMUNES.contains(&c) => 2969,
+        _ => declared,
+    }
+}
 use lcc::Lcc;
 use tmerc::TransverseMercator;
 
@@ -35,6 +61,18 @@ use tmerc::TransverseMercator;
 const A: f64 = 6_378_137.0;
 /// Aplatissement de l'ellipsoïde GRS80
 const F: f64 = 1.0 / 298.257_222_101;
+
+/// Ellipsoïde de référence
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ellipsoid {
+    /// Demi-grand axe (mètres)
+    pub a: f64,
+    /// Aplatissement
+    pub f: f64,
+}
+
+/// GRS80, ellipsoïde des réalisations de l'ITRS (RGF93, RGAF09…)
+pub(crate) const GRS80: Ellipsoid = Ellipsoid { a: A, f: F };
 
 /// Système de coordonnées géré en interne
 #[derive(Debug, Clone)]
@@ -66,11 +104,12 @@ impl Crs {
                     (zone - 41.0) * 1_000_000.0 + 200_000.0,
                 ))
             }
-            5490 | 32620 => Self::Tm(TransverseMercator::utm(20, false)),
-            4467 | 32621 => Self::Tm(TransverseMercator::utm(21, false)),
-            2972 | 32622 => Self::Tm(TransverseMercator::utm(22, false)),
-            4471 | 32738 => Self::Tm(TransverseMercator::utm(38, true)),
-            2975 | 32740 => Self::Tm(TransverseMercator::utm(40, true)),
+            5490 | 32620 => Self::Tm(TransverseMercator::utm(20, false, GRS80)),
+            4467 | 32621 => Self::Tm(TransverseMercator::utm(21, false, GRS80)),
+            2972 | 32622 => Self::Tm(TransverseMercator::utm(22, false, GRS80)),
+            4471 | 32738 => Self::Tm(TransverseMercator::utm(38, true, GRS80)),
+            2975 | 32740 => Self::Tm(TransverseMercator::utm(40, true, GRS80)),
+            2969 | 2970 | 2973 => Self::Tm(TransverseMercator::utm(20, false, INTERNATIONAL)),
             _ => return None,
         })
     }
@@ -102,12 +141,22 @@ impl Crs {
     }
 }
 
+/// Systèmes source et cible, avec leurs éventuels changements de datum
+struct Systems {
+    from: Crs,
+    /// Datum de la source → RGAF09
+    from_datum: Option<Helmert>,
+    /// RGAF09 → datum de la cible
+    to_datum: Option<Helmert>,
+    to: Crs,
+}
+
 /// Transformation d'un système de coordonnées vers un autre
 pub struct Reprojector {
     source: u32,
     target: u32,
-    /// Systèmes source et cible ; `None` s'ils sont identiques
-    systems: Option<(Crs, Crs)>,
+    /// `None` si la source et la cible sont identiques
+    systems: Option<Systems>,
 }
 
 impl Reprojector {
@@ -116,12 +165,18 @@ impl Reprojector {
         let systems = if source == target {
             None
         } else if let (Some(from), Some(to)) = (Crs::from_epsg(source), Crs::from_epsg(target)) {
-            Some((from, to))
+            Some(Systems {
+                from,
+                from_datum: Datum::from_epsg(source).helmert(),
+                to_datum: Datum::from_epsg(target).helmert(),
+                to,
+            })
         } else {
             bail!(
                 "reprojection EPSG:{source} → EPSG:{target} non prise en charge. Systèmes gérés : \
                  2154 (Lambert-93), 3942 à 3950 (CC42 à CC50), 5490, 2972, 2975, 4471, 4467 \
-                 (UTM outre-mer), 4326 (WGS 84) et 3857. Pour un autre système, utilisez \
+                 (UTM outre-mer), 2969, 2970 et 2973 (anciens systèmes des Antilles), 4326 (WGS 84) \
+                 et 3857. Pour un autre système, utilisez \
                  ST_Transform dans PostGIS."
             )
         };
@@ -149,11 +204,17 @@ impl Reprojector {
 
     /// Transforme une coordonnée
     pub fn transform(&self, x: f64, y: f64) -> Result<(f64, f64)> {
-        let Some((from, to)) = &self.systems else {
+        let Some(s) = &self.systems else {
             return Ok((x, y));
         };
-        let (lon, lat) = from.unproject(x, y);
-        let (tx, ty) = to.project(lon, lat);
+        let (mut lon, mut lat) = s.from.unproject(x, y);
+        if let Some(h) = &s.from_datum {
+            (lon, lat) = h.forward(lon, lat);
+        }
+        if let Some(h) = &s.to_datum {
+            (lon, lat) = h.inverse(lon, lat);
+        }
+        let (tx, ty) = s.to.project(lon, lat);
         if !(tx.is_finite() && ty.is_finite()) {
             bail!(
                 "coordonnée ({x}, {y}) hors du domaine de EPSG:{} → EPSG:{}",
@@ -200,7 +261,8 @@ pub fn round_geometry(geometry: &Geometry, decimals: u8) -> Geometry {
 mod tests {
     use super::*;
 
-    /// Valeurs de référence calculées par PostGIS 3.4 / PROJ 7.2 :
+    /// Valeurs de référence calculées par PostGIS 3.4 / PROJ 7.2 (anciens
+    /// systèmes des Antilles : PostGIS 3.7 / PROJ 9.6) :
     /// `ST_Transform(ST_SetSRID(ST_MakePoint(x, y), source), cible)`
     const REFERENCE: &[(u32, f64, f64, u32, f64, f64)] = &include!("reference_postgis.in");
 
@@ -234,12 +296,33 @@ mod tests {
             let back = Reprojector::new(target, source).unwrap();
             let (tx, ty) = there.transform(x, y).unwrap();
             let (bx, by) = back.transform(tx, ty).unwrap();
-            let tol = tolerance(source);
+            // Les anciens datums des Antilles s'inversent, comme dans PROJ, par la
+            // transposée d'une matrice de rotation linéarisée : l'aller-retour
+            // s'écarte de quelques millimètres (le carré des rotations × le rayon
+            // terrestre). Le sens utile, ancien système → actuel, est exact.
+            let legacy = [source, target]
+                .iter()
+                .any(|&e| Datum::from_epsg(e) != Datum::Itrs);
+            let tol = match (legacy, source) {
+                (true, 4326) => 1e-7, // ≈ 1 cm
+                (true, _) => 1e-2,
+                (false, _) => tolerance(source),
+            };
             assert!(
                 (bx - x).abs() < tol && (by - y).abs() < tol,
                 "aller-retour EPSG:{source} ↔ EPSG:{target} : ({x}, {y}) → ({bx}, {by})"
             );
         }
+    }
+
+    #[test]
+    fn fort_marigot_for_saint_martin_and_saint_barthelemy() {
+        assert_eq!(source_epsg(2970, Some("97123")), 2969);
+        assert_eq!(source_epsg(2970, Some("97127")), 2969);
+        assert_eq!(source_epsg(2970, Some("97101")), 2970);
+        assert_eq!(source_epsg(2970, None), 2970);
+        // Une archive déjà en RGAF09 n'est pas touchée
+        assert_eq!(source_epsg(5490, Some("97127")), 5490);
     }
 
     #[test]

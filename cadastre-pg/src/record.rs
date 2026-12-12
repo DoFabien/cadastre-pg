@@ -11,7 +11,7 @@ use geo::Geometry;
 
 use crate::config::{ColumnSpec, DataType, Layout, Source};
 use crate::date::Date;
-use crate::reproject::{round_geometry, Reprojector};
+use crate::reproject::{round_geometry, source_epsg, Reprojector};
 use crate::wkb;
 
 /// Taille de l'empreinte d'une ligne, en octets
@@ -70,7 +70,8 @@ impl Encoder {
         archive: &ArchiveName,
         source: &str,
     ) -> Result<ArchiveRows> {
-        let reprojector = Reprojector::new(parsed.projection.epsg, self.srid)?;
+        let epsg = source_epsg(parsed.projection.epsg, Some(&archive.commune));
+        let reprojector = Reprojector::new(epsg, self.srid)?;
         let prefix = archive.id_prefix();
         let context = SheetContext::new(parsed);
 

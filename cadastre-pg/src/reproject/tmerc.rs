@@ -1,8 +1,8 @@
 //! Projection Mercator transverse (UTM) par les séries de Krüger
 
-use super::{A, F};
+use super::Ellipsoid;
 
-/// Paramètres précalculés d'une projection Mercator transverse sur GRS80
+/// Paramètres précalculés d'une projection Mercator transverse
 #[derive(Debug, Clone)]
 pub struct TransverseMercator {
     /// Longitude du méridien central (radians)
@@ -18,11 +18,12 @@ pub struct TransverseMercator {
 }
 
 impl TransverseMercator {
-    /// Fuseau UTM `zone`, hémisphère sud si `south`
-    pub fn utm(zone: u32, south: bool) -> Self {
+    /// Fuseau UTM `zone` sur l'ellipsoïde `ellipsoid`, hémisphère sud si `south`
+    pub fn utm(zone: u32, south: bool, ellipsoid: Ellipsoid) -> Self {
         // Séries de Krüger à l'ordre 6 (Karney 2011), précision nanométrique
         // dans tout le fuseau
-        let n = F / (2.0 - F);
+        let Ellipsoid { a, f } = ellipsoid;
+        let n = f / (2.0 - f);
         let n2 = n * n;
         let n3 = n2 * n;
         let n4 = n3 * n;
@@ -31,8 +32,8 @@ impl TransverseMercator {
 
         Self {
             lon0: (f64::from(zone) * 6.0 - 183.0).to_radians(),
-            k0a: 0.9996 * A / (1.0 + n) * (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0),
-            e: (2.0 * F - F * F).sqrt(),
+            k0a: 0.9996 * a / (1.0 + n) * (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0),
+            e: (2.0 * f - f * f).sqrt(),
             x0: 500_000.0,
             y0: if south { 10_000_000.0 } else { 0.0 },
             alpha: [
@@ -112,11 +113,11 @@ mod tests {
 
     #[test]
     fn central_meridian_on_equator() {
-        let p = TransverseMercator::utm(20, false);
+        let p = TransverseMercator::utm(20, false, crate::reproject::GRS80);
         let (x, y) = p.forward((-63.0_f64).to_radians(), 0.0);
         assert!((x - 500_000.0).abs() < 1e-6 && y.abs() < 1e-6);
 
-        let south = TransverseMercator::utm(40, true);
+        let south = TransverseMercator::utm(40, true, crate::reproject::GRS80);
         let (x, y) = south.forward(57.0_f64.to_radians(), 0.0);
         assert!((x - 500_000.0).abs() < 1e-6 && (y - 10_000_000.0).abs() < 1e-6);
     }

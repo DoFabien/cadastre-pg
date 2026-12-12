@@ -15,7 +15,7 @@ use geo::{Coord, Geometry, LineString, Polygon};
 use serde_json::{json, Value};
 
 use crate::record::{is_identified, position_geometry, split_geometry_errors};
-use crate::reproject::{default_precision, round_geometry, Reprojector};
+use crate::reproject::{default_precision, round_geometry, source_epsg, Reprojector};
 
 /// Paramètres d'un export
 #[derive(Debug, Clone)]
@@ -47,9 +47,13 @@ pub fn export_archive(
     options: &ExportOptions,
 ) -> Result<ExportSummary> {
     let parsed = edigeo::parse(archive)?;
-    let srid = options.srid.unwrap_or(parsed.projection.epsg);
+    let epsg = source_epsg(
+        parsed.projection.epsg,
+        parsed.archive.as_ref().map(|a| a.commune.as_str()),
+    );
+    let srid = options.srid.unwrap_or(epsg);
     let precision = options.precision.unwrap_or_else(|| default_precision(srid));
-    let reprojector = Reprojector::new(parsed.projection.epsg, srid)?;
+    let reprojector = Reprojector::new(epsg, srid)?;
 
     let name = archive
         .file_name()
