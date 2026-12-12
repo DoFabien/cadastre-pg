@@ -15,7 +15,7 @@ La norme n'est pas suivie à la lettre : la référence est ce que la DGFiP prod
 
 ```toml
 [dependencies]
-edigeo = { git = "https://github.com/DoFabien/cadastre-pg" }
+edigeo = "0.5"
 ```
 
 ```rust,no_run
