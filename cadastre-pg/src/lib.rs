@@ -3,6 +3,7 @@
 //!
 //! - [`import`] : import d'un millésime dans PostGIS ;
 //! - [`geojson`] : export GeoJSON sans base de données ;
+//! - [`dfi`] : import des documents de filiation informatisés (DFI) ;
 //! - [`config`] : choix des tables et des colonnes ;
 //! - [`reproject`] : reprojection en Rust pur des systèmes français.
 
@@ -12,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod date;
 pub mod db;
+pub mod dfi;
 pub mod geojson;
 pub mod import;
 pub mod record;

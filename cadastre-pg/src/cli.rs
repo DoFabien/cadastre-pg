@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 use crate::config::Config;
 use crate::date::Date;
 use crate::db::{DbConfig, SslMode};
+use crate::dfi::{self, DfiOptions};
 use crate::geojson::{self, ExportOptions};
 use crate::import::{self, ImportOptions, ImportReport};
 use crate::reproject::Reprojector;
@@ -23,7 +24,8 @@ use crate::reproject::Reprojector;
 #[command(
     long_about = "Importe le cadastre EDIGEO (PCI vecteur) dans PostGIS en conservant l'historique \
                   des versions de chaque objet.\n\nSans sous-commande : import dans PostGIS. \
-                  « to-geojson » : export GeoJSON, sans base de données."
+                  « to-geojson » : export GeoJSON, sans base de données. « dfi » : import des \
+                  documents de filiation informatisés (DFI) des parcelles."
 )]
 #[command(subcommand_negates_reqs = true)]
 pub struct Cli {
@@ -42,6 +44,8 @@ pub struct Cli {
     import: ImportArgs,
 }
 
+// Analysée une seule fois au lancement : la taille des variantes est sans effet
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Exporter des archives EDIGEO en GeoJSON (sans base de données)
@@ -66,6 +70,102 @@ enum Command {
         #[arg(short, long)]
         jobs: Option<usize>,
     },
+
+    /// Documents de filiation informatisés (DFI) : import et fonctions SQL
+    #[command(subcommand)]
+    Dfi(DfiCommand),
+}
+
+/// Sous-commandes DFI
+#[derive(Subcommand)]
+enum DfiCommand {
+    /// Télécharger un millésime DFI sur data.gouv.fr et l'importer (remplace l'import précédent)
+    Import(DfiImportArgs),
+
+    /// Lister les millésimes DFI publiés sur data.gouv.fr
+    Millesimes,
+
+    /// Réinstaller les fonctions SQL (filiation, géocodage) sans réimporter
+    Fonctions(DfiSchemaArgs),
+}
+
+/// Schéma DFI et table des parcelles du géocodage
+#[derive(Args)]
+struct DfiSchemaArgs {
+    /// Schéma PostgreSQL des DFI
+    #[arg(long, default_value = "dfi")]
+    schema: String,
+
+    /// Table historisée des parcelles (colonnes id, geometry, valid_from,
+    /// valid_to) utilisée par le géocodage par la filiation
+    #[arg(
+        long,
+        default_value = "cadastre.edi_parcelles",
+        value_name = "SCHEMA.TABLE"
+    )]
+    parcelles: String,
+
+    #[command(flatten)]
+    connection: ConnectionArgs,
+}
+
+/// Arguments de l'import DFI
+#[derive(Args)]
+struct DfiImportArgs {
+    #[command(flatten)]
+    target: DfiSchemaArgs,
+
+    /// Millésime à télécharger (AAAA-MM, voir « dfi millesimes ») ; le plus récent par défaut
+    #[arg(long, value_name = "AAAA-MM")]
+    millesime: Option<String>,
+
+    /// Archive DFI locale (zip ou 7z) à importer au lieu de télécharger (répétable)
+    #[arg(long = "zip", value_name = "FICHIER")]
+    zips: Vec<PathBuf>,
+
+    /// Répertoire des téléchargements et des extractions 7z
+    #[arg(long, default_value = "dfi-archives", value_name = "REPERTOIRE")]
+    cache_dir: PathBuf,
+
+    /// Supprimer en fin d'import les archives téléchargées et les extractions 7z
+    #[arg(long)]
+    purge: bool,
+
+    /// Fichiers départementaux chargés en parallèle (défaut : nombre de cœurs, 8 au plus)
+    #[arg(long)]
+    jobs: Option<usize>,
+
+    /// Réimporter des archives déjà importées
+    #[arg(long)]
+    force: bool,
+
+    /// Accepter un millésime où des départements manquent
+    #[arg(long)]
+    allow_partial: bool,
+
+    /// Tables non journalisées : import presque deux fois plus rapide, mais
+    /// PostgreSQL les vide après un arrêt brutal du serveur (il faut alors réimporter)
+    #[arg(long)]
+    unlogged: bool,
+}
+
+impl DfiImportArgs {
+    fn into_options(self) -> Result<DfiOptions> {
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        Ok(DfiOptions {
+            db: self.target.connection.db_config()?,
+            schema: self.target.schema,
+            parcelles: self.target.parcelles,
+            millesime: self.millesime,
+            zips: self.zips,
+            cache_dir: self.cache_dir,
+            jobs: self.jobs.unwrap_or(cores.min(8)).clamp(1, 64),
+            force: self.force,
+            allow_partial: self.allow_partial,
+            unlogged: self.unlogged,
+            purge: self.purge,
+        })
+    }
 }
 
 /// Arguments de l'import PostGIS (commande par défaut)
@@ -120,6 +220,21 @@ struct ImportArgs {
     #[arg(long, alias = "threads")]
     jobs: Option<usize>,
 
+    #[command(flatten)]
+    connection: ConnectionArgs,
+
+    /// Obsolète : le département est déduit du nom des archives
+    #[arg(long, hide = true)]
+    dep: Option<String>,
+
+    /// Nombre approximatif d'archives par transaction
+    #[arg(long, hide = true, default_value_t = 2000)]
+    batch_size: usize,
+}
+
+/// Connexion à PostgreSQL, commune à l'import du cadastre et à celui des DFI
+#[derive(Args)]
+struct ConnectionArgs {
     /// Hôte PostgreSQL (défaut : $PGHOST ou localhost)
     #[arg(long)]
     host: Option<String>,
@@ -149,14 +264,35 @@ struct ImportArgs {
     /// Autorité de certification du serveur, au format PEM (défaut : $PGSSLROOTCERT)
     #[arg(long, value_name = "FICHIER")]
     sslrootcert: Option<PathBuf>,
+}
 
-    /// Obsolète : le département est déduit du nom des archives
-    #[arg(long, hide = true)]
-    dep: Option<String>,
-
-    /// Nombre approximatif d'archives par transaction
-    #[arg(long, hide = true, default_value_t = 2000)]
-    batch_size: usize,
+impl ConnectionArgs {
+    /// Paramètres de connexion : variables `PG*` surchargées par les options
+    fn db_config(self) -> Result<DbConfig> {
+        let mut db = DbConfig::from_env()?;
+        if let Some(host) = self.host {
+            db.host = host;
+        }
+        if let Some(port) = self.port {
+            db.port = port;
+        }
+        if let Some(database) = self.database {
+            db.dbname = database;
+        }
+        if let Some(user) = self.user {
+            db.user = user;
+        }
+        if self.password.is_some() {
+            db.password = self.password;
+        }
+        if let Some(ssl) = &self.ssl {
+            db.ssl = SslMode::parse(ssl).context("--ssl")?;
+        }
+        if self.sslrootcert.is_some() {
+            db.ssl_root_cert = self.sslrootcert;
+        }
+        Ok(db)
+    }
 }
 
 impl Cli {
@@ -221,6 +357,7 @@ impl Cli {
                 jobs,
                 self.quiet,
             ),
+            Some(Command::Dfi(command)) => run_dfi(command, self.quiet).await,
             None => {
                 let options = self.import.into_options()?;
                 let report = import::run(&options).await?;
@@ -240,30 +377,43 @@ impl Cli {
     }
 }
 
+async fn run_dfi(command: DfiCommand, quiet: bool) -> Result<ExitCode> {
+    match command {
+        DfiCommand::Import(args) => {
+            let report = dfi::import(&args.into_options()?).await?;
+            if !quiet {
+                print!("{}", dfi::render_report(&report));
+            }
+        }
+        DfiCommand::Millesimes => {
+            for millesime in dfi::millesimes().await? {
+                println!("{}", millesime.label());
+                for url in &millesime.urls {
+                    println!("  {url}");
+                }
+            }
+        }
+        DfiCommand::Fonctions(args) => {
+            let db = args.connection.db_config()?;
+            let geocoding = dfi::install_functions(&db, &args.schema, &args.parcelles).await?;
+            if !quiet {
+                println!(
+                    "Fonctions installées dans le schéma {}{}",
+                    args.schema,
+                    match geocoding {
+                        Some(table) => format!(" (géocodage sur {table})"),
+                        None => " (sans le géocodage)".to_string(),
+                    }
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 impl ImportArgs {
     fn into_options(self) -> Result<ImportOptions> {
-        let mut db = DbConfig::from_env()?;
-        if let Some(host) = self.host {
-            db.host = host;
-        }
-        if let Some(port) = self.port {
-            db.port = port;
-        }
-        if let Some(database) = self.database {
-            db.dbname = database;
-        }
-        if let Some(user) = self.user {
-            db.user = user;
-        }
-        if self.password.is_some() {
-            db.password = self.password;
-        }
-        if let Some(ssl) = &self.ssl {
-            db.ssl = SslMode::parse(ssl).context("--ssl")?;
-        }
-        if self.sslrootcert.is_some() {
-            db.ssl_root_cert = self.sslrootcert;
-        }
+        let db = self.connection.db_config()?;
         if self.dep.is_some() {
             warn!("--dep est obsolète et ignoré : le département est déduit du nom des archives");
         }

@@ -1,6 +1,6 @@
 # cadastre-pg
 
-Importe le cadastre EDIGEO (PCI vecteur de la DGFiP) dans PostGIS **en conservant l'historique** de chaque objet, millésime après millésime. Exporte aussi en GeoJSON, sans base de données.
+Importe le cadastre EDIGEO (PCI vecteur de la DGFiP) dans PostGIS **en conservant l'historique** de chaque objet, millésime après millésime. Exporte aussi en GeoJSON, sans base de données, et importe les documents de filiation informatisés (DFI) des parcelles.
 
 > Une version Node.js historique est disponible sur la branche [`js`](../../tree/js).
 
@@ -12,6 +12,7 @@ Importe le cadastre EDIGEO (PCI vecteur de la DGFiP) dans PostGIS **en conservan
 - **Imports incrémentaux et reprenables** : une commune dont les archives n'ont pas changé n'est pas relue ; un import interrompu reprend là où il s'est arrêté.
 - **Sûr** : une commune n'est jamais à moitié à jour (une transaction par lot de communes), une archive illisible ne dégrade pas l'existant.
 - Tables et colonnes configurables (`full`, `light`, `bati` ou fichier JSON).
+- **Filiation des parcelles** : import des DFI de la DGFiP, avec des fonctions SQL pour remonter ou descendre la filiation d'une parcelle et la géocoder quand elle n'a pas de géométrie.
 
 ## Installation
 
@@ -279,6 +280,88 @@ cadastre-pg to-geojson -p <CHEMIN> -o <SORTIE> [--srid 4326] [--precision 7] [--
 Écrit un fichier par type d'objet et par archive : `<SORTIE>/<archive>/<type>.geojson`. Sans `--srid`, les coordonnées restent dans le système de l'archive ; avec `--srid 4326`, les fichiers suivent la RFC 7946.
 
 Les options de l'export se placent **après** `to-geojson` : une option de l'import placée avant (`cadastre-pg --srid 4326 to-geojson …`) est refusée, au lieu d'être ignorée. Comme le répertoire de sortie est nommé d'après l'archive, deux archives de même nom (deux millésimes de la même feuille) ne peuvent pas être exportées dans la même commande. Les archives sont traitées en parallèle (`--jobs`, par défaut le nombre de cœurs).
+
+## Documents de filiation (DFI)
+
+Les [documents de filiation informatisés](https://www.data.gouv.fr/datasets/documents-de-filiation-informatises-dfi-des-parcelles) décrivent, depuis l'informatisation du cadastre, chaque opération qui transforme des parcelles mères en parcelles filles : division, réunion, remaniement, passage au domaine public. Ils permettent de suivre une parcelle disparue jusqu'à ses descendantes, et de géocoder une parcelle qui n'a pas de géométrie dans l'historique du cadastre.
+
+```sh
+cadastre-pg dfi millesimes                  # millésimes publiés sur data.gouv.fr
+cadastre-pg dfi import --purge              # télécharge le plus récent, l'importe, supprime les archives
+cadastre-pg dfi fonctions                   # réinstalle les fonctions SQL sans réimporter
+```
+
+La connexion se règle comme pour l'import du cadastre (options `--host`, `--database`… ou variables `PG*`).
+
+| Option de `dfi import` | Rôle |
+|---|---|
+| `--millesime AAAA-MM` | Un autre millésime que le plus récent |
+| `--zip FICHIER` (répétable) | Archives locales au lieu du téléchargement |
+| `--schema dfi` | Schéma cible |
+| `--parcelles cadastre.edi_parcelles` | Table historisée des parcelles utilisée par le géocodage |
+| `--cache-dir dfi-archives` | Répertoire des téléchargements et des extractions 7z |
+| `--purge` | Supprime en fin d'import les archives téléchargées et les extractions 7z (jamais les archives `--zip`) |
+| `--jobs 8` | Fichiers départementaux chargés en parallèle |
+| `--unlogged` | Tables non journalisées : import presque deux fois plus rapide, mais PostgreSQL les vide après un arrêt brutal du serveur ; l'import suivant les recharge |
+| `--force` | Réimporte le millésime déjà en place |
+| `--allow-partial` | Accepte un millésime où des départements manquent |
+
+Chaque millésime DFI est un historique complet : l'import **remplace** le précédent. Les tables sont chargées et indexées dans le schéma `<schéma>_import`, puis basculées dans le schéma cible en une transaction ; les lectures ne sont jamais interrompues. Les droits accordés (`GRANT`) sur les tables remplacées sont reportés sur les nouvelles. Un seul import DFI à la fois par schéma.
+
+Un millésime déjà en place n'est pas rechargé : il est reconnu avant tout téléchargement si le serveur annonce les mêmes archives (adresse, taille, `ETag`, date de modification) que lors de l'import, sinon à l'empreinte des archives. Seul le dernier import compte : revenir à un millésime antérieur le recharge.
+
+Les archives sont reconnues à leur signature, pas à leur extension : un zip de fichiers départementaux (depuis 2026), ou un 7z contenant un zip par département (2025, parfois nommé `.zip`). L'import échoue s'il manque un des 101 départements, sauf avec `--allow-partial`, et toujours si les archives mélangent deux millésimes. Un millésime complet (21 millions de mouvements, 47 millions de liens) se charge en un peu plus d'une minute, index compris.
+
+### Tables
+
+`dfi.mouvement` : une ligne par lot d'analyse, c'est-à-dire par opération transformant des parcelles mères en parcelles filles.
+
+| Colonne | Contenu |
+|---|---|
+| `id` | Identifiant interne, réattribué à chaque import |
+| `commune`, `prefixe`, `dfi_num`, `lot_num` | Clé stable du lot |
+| `date_validation` | Date de validation du DFI (pas la date de l'acte) |
+| `nature` | Nature du DFI, libellés dans `dfi.nature` |
+| `nb_meres`, `nb_filles` | Nombre de parcelles de chaque côté |
+
+`dfi.filiation` : une ligne par couple (mère, fille) d'un mouvement.
+
+| Colonne | Contenu |
+|---|---|
+| `mere` | Identifiant à 14 caractères, comme `edi_parcelles.id`. `NULL` : fille issue du domaine non cadastré |
+| `fille` | Identifiant à 14 caractères. `NULL` : mère passée au domaine public |
+| `mouvement_id` | Mouvement à l'origine du lien |
+
+`dfi._dfi_imports` journalise chaque import (millésime, empreinte et provenance des archives, compteurs, durées). Ce journal est distinct de `_imports`, celui de l'import du cadastre : les deux imports peuvent partager un schéma.
+
+### Fonctions
+
+```sql
+SELECT * FROM dfi.descendants('900010000D0095');
+SELECT * FROM dfi.ancetres('90001000AH0014');
+SELECT * FROM dfi.geocode('900010000D0095');
+```
+
+`descendants` et `ancetres` renvoient chaque parcelle liée, le nombre de mouvements qui la sépare de la parcelle demandée, et le mouvement concerné.
+
+`geocode` renvoie une ligne : `parcelle, methode, geom, sources, niveau, complet, deborde`. Elle essaie dans l'ordre :
+
+1. `directe` : la parcelle a une géométrie dans la table des parcelles (sa version la plus récente qui en a une).
+2. `descendants` : pour une parcelle disparue, réunion des premières descendantes géocodées de chaque branche.
+3. `ancetres` : pour une parcelle trop récente, réunion des premières ancêtres géocodées de chaque branche.
+
+`methode` est `NULL` si rien n'est trouvé. `sources` liste les parcelles dont la géométrie est utilisée. La géométrie est fidèle quand `complet` est vrai et `deborde` faux :
+
+- `complet` faux : une branche n'aboutit à aucune géométrie (passage au domaine public, par exemple), la géométrie ne couvre pas toute l'emprise ;
+- `deborde` vrai : la géométrie peut dépasser l'emprise réelle (réunion avec d'autres parcelles en descendant, division en remontant).
+
+La fonction n'est installée que si la table des parcelles existe avec les colonnes `id`, `geometry`, `valid_from` et `valid_to` ; sinon, celle d'un import précédent est supprimée. Une version de parcelle sans géométrie est ignorée.
+
+### Limites des données
+
+- Les DFI commencent à l'informatisation du cadastre (1985 à 1990 selon le département, 2011 à Mayotte). Une parcelle jamais modifiée depuis n'y figure pas.
+- Les remembrements et les fusions de communes ne produisent pas de DFI : la chaîne s'interrompt à ces endroits.
+- Le format attendu est celui du descriptif DGFiP de janvier 2025 (en-tête de 76 caractères). Un fichier d'un autre format est rejeté, pas importé de travers.
 
 ## Performances
 

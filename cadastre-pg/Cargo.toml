@@ -2,7 +2,8 @@
 name = "cadastre-pg"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# sevenz-rust2 (archives DFI 7z) demande Rust 1.93 ; edigeo reste à 1.90
+rust-version = "1.93"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -17,7 +18,7 @@ geo.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -29,6 +30,11 @@ clap.workspace = true
 dotenvy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Import DFI : téléchargement sur data.gouv.fr (TLS par rustls + ring, comme
+# la connexion PostgreSQL) et lecture des archives zip et 7z
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "deflate"] }
 
 [dev-dependencies]
 criterion.workspace = true
