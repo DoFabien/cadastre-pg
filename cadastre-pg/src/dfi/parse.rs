@@ -99,9 +99,13 @@ fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|l| !l.is_empty())
 }
 
-/// Parse un fichier départemental. Les mouvements reçoivent les identifiants
-/// `first_id`, `first_id + 1`, … dans l'ordre du fichier.
-pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
+/// Parse le fichier du département `dep` (`900`, `2A0`, `971`). Les mouvements
+/// reçoivent les identifiants `first_id`, `first_id + 1`, … dans l'ordre du
+/// fichier.
+///
+/// Chaque ligne doit porter le département du fichier : le contrôle des
+/// départements présents repose sur les noms de fichiers.
+pub fn parse_file(data: &[u8], dep: &str, first_id: i32) -> Result<Batch> {
     let mut mouvements = Vec::with_capacity(data.len() / 3);
     let mut filiations = Vec::with_capacity(data.len() / 2);
     mouvements.extend_from_slice(PGCOPY_HEADER);
@@ -110,7 +114,7 @@ pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
     let mut stats = Stats::default();
     let mut meres: Vec<Idu> = Vec::with_capacity(176);
     let mut filles: Vec<Idu> = Vec::with_capacity(176);
-    let mut id = first_id;
+    let mut next_id = Some(first_id);
     let mut it = lines(data);
     let mut no = 0u64;
 
@@ -119,6 +123,8 @@ pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
         let Some(l2) = it.next() else {
             bail!("ligne {no} : ligne de type 1 sans ligne de type 2 (fin de fichier)");
         };
+        let id =
+            next_id.ok_or_else(|| anyhow::anyhow!("dépassement de l'identifiant de mouvement"))?;
         let h = parse_header(l1).map_err(|e| e.context(format!("ligne {no}")))?;
         parse_header(l2).map_err(|e| e.context(format!("ligne {}", no + 1)))?;
         ensure!(
@@ -130,6 +136,11 @@ pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
         ensure!(
             l1[..TYPE_POS] == l2[..TYPE_POS],
             "ligne {no} : les lignes mères et filles ne décrivent pas le même lot"
+        );
+        ensure!(
+            l1[..3].eq_ignore_ascii_case(dep.as_bytes()),
+            "ligne {no} : département {} dans le fichier du département {dep}",
+            String::from_utf8_lossy(&l1[..3])
         );
         parse_cells(l1, &h, &mut meres).map_err(|e| e.context(format!("ligne {no}")))?;
         parse_cells(l2, &h, &mut filles).map_err(|e| e.context(format!("ligne {}", no + 1)))?;
@@ -144,8 +155,13 @@ pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
         put_i32_field(&mut mouvements, h.lot_num);
         put_i32_field(&mut mouvements, h.date);
         put_i16_field(&mut mouvements, h.nature);
-        put_i16_field(&mut mouvements, meres.len() as i16);
-        put_i16_field(&mut mouvements, filles.len() as i16);
+        let (nb_meres, nb_filles) = match (i16::try_from(meres.len()), i16::try_from(filles.len()))
+        {
+            (Ok(nb_meres), Ok(nb_filles)) => (nb_meres, nb_filles),
+            _ => bail!("ligne {no} : trop de parcelles dans le lot"),
+        };
+        put_i16_field(&mut mouvements, nb_meres);
+        put_i16_field(&mut mouvements, nb_filles);
 
         // dfi.filiation : produit mères × filles, NULL pour un côté vide.
         match (meres.is_empty(), filles.is_empty()) {
@@ -170,17 +186,15 @@ pub fn parse_file(data: &[u8], first_id: i32) -> Result<Batch> {
                         put_edge(&mut filiations, Some(m), Some(f), id);
                     }
                 }
-                stats.filiations += (meres.len() * filles.len()) as u64;
+                stats.filiations += meres.len() as u64 * filles.len() as u64;
             }
         }
 
         stats.mouvements += 1;
-        stats.max_cellules = stats.max_cellules.max(meres.len().max(filles.len()) as u16);
+        stats.max_cellules = stats.max_cellules.max(nb_meres.max(nb_filles) as u16);
         stats.date_min = Some(stats.date_min.map_or(h.date, |d| d.min(h.date)));
         stats.date_max = Some(stats.date_max.map_or(h.date, |d| d.max(h.date)));
-        id = id
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("dépassement de l'identifiant de mouvement"))?;
+        next_id = id.checked_add(1);
     }
     stats.lignes = no;
 
@@ -220,7 +234,7 @@ fn parse_header(l: &[u8]) -> Result<Header> {
         dep.iter()
             .chain(commune)
             .chain(prefixe)
-            .all(u8::is_ascii_alphanumeric),
+            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()),
         "code département, commune ou préfixe invalide"
     );
     // Le code département est sur 2 caractères + un 3e : « 0 » en métropole
@@ -428,7 +442,7 @@ mod tests {
     fn ligne_reelle_du_territoire_de_belfort() {
         let data = b"900;001;000;0000150;1;19890807;XXXXXREDACTEURDUDOCUMENTXXXXXX;XNUMX;00001;1; D0095;\r\n\
                      900;001;000;0000150;1;19890807;XXXXXREDACTEURDUDOCUMENTXXXXXX;XNUMX;00001;2; D0212; D0213;\r\n";
-        let b = parse_file(data, 42).unwrap();
+        let b = parse_file(data, "900", 42).unwrap();
         assert_eq!(b.stats.lignes, 2);
         assert_eq!(b.stats.mouvements, 1);
         assert_eq!(b.stats.filiations, 2);
@@ -467,7 +481,7 @@ mod tests {
                 line(loc, "0000001", 1, "20200102", "00001", 1, &[cell]),
                 line(loc, "0000001", 1, "20200102", "00001", 2, &[]),
             ]);
-            let f = decode(&parse_file(&data, 1).unwrap().filiations);
+            let f = decode(&parse_file(&data, &loc[..3], 1).unwrap().filiations);
             assert_eq!(text(&f[0][0]).unwrap(), attendu);
         }
     }
@@ -506,7 +520,7 @@ mod tests {
             line(loc, "0000003", 1, "20210305", "00001", 2, &[]),
         ]);
         assert_eq!(count_lines(&data), 8);
-        let b = parse_file(&data, 10).unwrap();
+        let b = parse_file(&data, "900", 10).unwrap();
         assert_eq!(
             (
                 b.stats.mouvements,
@@ -567,7 +581,7 @@ mod tests {
         ]);
         data.truncate(data.len() - 2);
         assert_eq!(count_lines(&data), 2);
-        assert_eq!(parse_file(&data, 1).unwrap().stats.mouvements, 1);
+        assert_eq!(parse_file(&data, "900", 1).unwrap().stats.mouvements, 1);
     }
 
     #[test]
@@ -575,7 +589,12 @@ mod tests {
         let loc = "900;001;000";
         let ok1 = line(loc, "0000001", 1, "20200102", "00001", 1, &["AA0001"]);
         let ok2 = line(loc, "0000001", 1, "20200102", "00001", 2, &["AA0002"]);
-        let err = |lines: &[String]| parse_file(&file(lines), 1).err().map(|e| format!("{e:#}"));
+        let err_in = |dep: &str, lines: &[String]| {
+            parse_file(&file(lines), dep, 1)
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        let err = |lines: &[String]| err_in("900", lines);
 
         assert!(err(&[ok1.clone(), ok2.clone()]).is_none());
         // ligne mère orpheline
@@ -604,7 +623,20 @@ mod tests {
         // DOM : 3e chiffre du département ≠ 1er chiffre de la commune
         let dom1 = line("971;201;000", "0000001", 1, "20200102", "00001", 1, &[]);
         let dom2 = line("971;201;000", "0000001", 1, "20200102", "00001", 2, &[]);
-        assert!(err(&[dom1, dom2]).unwrap().contains("DOM"));
+        assert!(err_in("971", &[dom1, dom2]).unwrap().contains("DOM"));
+        // lignes d'un autre département que celui du fichier
+        assert!(err_in("250", &[ok1.clone(), ok2.clone()])
+            .unwrap()
+            .contains("dans le fichier du département 250"));
+        // code en minuscules
+        let min1 = line("2a0;249;000", "0000001", 1, "20200102", "00001", 1, &[]);
+        let min2 = line("2a0;249;000", "0000001", 1, "20200102", "00001", 2, &[]);
+        assert!(err_in("2A0", &[min1, min2]).unwrap().contains("invalide"));
+        // dernier identifiant disponible : accepté, le suivant ne l'est plus
+        let last = file(&[ok1.clone(), ok2.clone()]);
+        assert!(parse_file(&last, "900", i32::MAX).is_ok());
+        let two = file(&[ok1.clone(), ok2.clone(), ok1.clone(), ok2.clone()]);
+        assert!(parse_file(&two, "900", i32::MAX).is_err());
     }
 
     #[test]

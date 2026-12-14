@@ -116,7 +116,10 @@ impl DbConfig {
             .port(self.port)
             .dbname(&self.dbname)
             .user(&self.user)
-            .application_name("cadastre-pg");
+            .application_name("cadastre-pg")
+            // Une connexion reste inactive pendant un téléchargement ou une
+            // construction d'index : sans signe de vie, un pare-feu la coupe
+            .keepalives_idle(std::time::Duration::from_secs(60));
         if let Some(password) = &self.password {
             config.password(password);
         }

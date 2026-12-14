@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::Bytes;
 use futures::SinkExt;
 use tokio_postgres::Client;
@@ -13,7 +13,8 @@ use tracing::{info, warn};
 
 use super::parse::{self, Stats};
 use super::source::{self, Member, Source};
-use crate::db::DbConfig;
+use crate::config::validate_identifier;
+use crate::db::{qualified, quote, DbConfig};
 
 const TABLES_SQL: &str = include_str!("sql/tables.sql");
 const FONCTIONS_SQL: &str = include_str!("sql/fonctions.sql");
@@ -22,16 +23,18 @@ const GEOCODAGE_SQL: &str = include_str!("sql/geocodage.sql");
 /// Taille des messages CopyData envoyés au serveur.
 const COPY_CHUNK: usize = 1 << 20;
 
-/// Un identifiant SQL simple, utilisable sans guillemets. 50 caractères au
-/// plus : le schéma de travail lui ajoute `_import`.
-pub fn check_ident(name: &str) -> Result<()> {
-    let mut chars = name.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+/// Marque du schéma de travail : seul un schéma qui la porte est supprimé.
+const STAGE_MARKER: &str = "cadastre-pg : schéma de travail des imports DFI";
+
+/// Le schéma cible : un identifiant SQL simple, assez court pour que le
+/// schéma de travail (`<schéma>_import`) en reste un. Les requêtes le citent
+/// ([`quote`]) : un mot réservé (`user`) est accepté.
+pub fn check_schema(schema: &str) -> Result<()> {
+    validate_identifier(schema, "schéma")?;
     ensure!(
-        first_ok && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && name.len() <= 50,
-        "identifiant SQL invalide « {name} » (lettres minuscules, chiffres et _ uniquement, 50 caractères au plus)"
+        stage_schema(schema).len() <= 63,
+        "schéma « {schema} » trop long : {} caractères au plus",
+        63 - "_import".len()
     );
     Ok(())
 }
@@ -103,9 +106,9 @@ pub async fn last_import(client: &Client, schema: &str) -> Result<Option<LastImp
             "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL \
                 AND to_regclass($3) IS NOT NULL",
             &[
-                &format!("{schema}.{JOURNAL}"),
-                &format!("{schema}.mouvement"),
-                &format!("{schema}.filiation"),
+                &qualified(schema, JOURNAL),
+                &qualified(schema, "mouvement"),
+                &qualified(schema, "filiation"),
             ],
         )
         .await?
@@ -118,7 +121,8 @@ pub async fn last_import(client: &Client, schema: &str) -> Result<Option<LastImp
             &format!(
                 "SELECT import_id, to_char(millesime, 'YYYY-MM'), empreinte, \
                         (report -> 'sources')::text \
-                 FROM {schema}.{JOURNAL} ORDER BY import_id DESC LIMIT 1"
+                 FROM {} ORDER BY import_id DESC LIMIT 1",
+                qualified(schema, JOURNAL)
             ),
             &[],
         )
@@ -129,8 +133,9 @@ pub async fn last_import(client: &Client, schema: &str) -> Result<Option<LastImp
     let loaded: bool = client
         .query_one(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM {schema}.mouvement) \
-                    AND EXISTS (SELECT 1 FROM {schema}.filiation)"
+                "SELECT EXISTS (SELECT 1 FROM {}) AND EXISTS (SELECT 1 FROM {})",
+                qualified(schema, "mouvement"),
+                qualified(schema, "filiation")
             ),
             &[],
         )
@@ -162,9 +167,10 @@ pub async fn record_sources(
     client
         .execute(
             &format!(
-                "UPDATE {schema}.{JOURNAL} \
+                "UPDATE {} \
                  SET report = jsonb_set(report, '{{sources}}', $1::text::jsonb) \
-                 WHERE import_id = $2"
+                 WHERE import_id = $2",
+                qualified(schema, JOURNAL)
             ),
             &[&serde_json::to_string(sources)?, &import_id],
         )
@@ -176,8 +182,25 @@ pub async fn record_sources(
 ///
 /// Avec `unlogged`, les deux grandes tables ne sont pas journalisées : import
 /// plus rapide, mais PostgreSQL les vide après un arrêt brutal du serveur.
+///
+/// Un schéma de ce nom qui ne vient pas d'un import DFI n'est pas supprimé :
+/// l'import est refusé.
 pub async fn prepare_stage(client: &Client, schema: &str, unlogged: bool) -> Result<()> {
-    let stage = stage_schema(schema);
+    let name = stage_schema(schema);
+    let foreign: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = $1 \
+                AND obj_description(n.oid, 'pg_namespace') IS DISTINCT FROM $2)",
+            &[&name, &STAGE_MARKER],
+        )
+        .await?
+        .get(0);
+    ensure!(
+        !foreign,
+        "le schéma {name} existe et ne vient pas d'un import DFI : supprimez-le, ou \
+         choisissez un autre --schema (l'import charge ses tables dans <schéma>_import)"
+    );
+    let stage = quote(&name);
     let mut tables = TABLES_SQL.replace("{schema}", &stage);
     if unlogged {
         for table in ["mouvement", "filiation"] {
@@ -191,7 +214,8 @@ pub async fn prepare_stage(client: &Client, schema: &str, unlogged: bool) -> Res
     }
     client
         .batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {stage} CASCADE; CREATE SCHEMA {stage};\n{tables}"
+            "DROP SCHEMA IF EXISTS {stage} CASCADE; CREATE SCHEMA {stage};\n\
+             COMMENT ON SCHEMA {stage} IS '{STAGE_MARKER}';\n{tables}"
         ))
         .await
         .context("création du schéma de travail")?;
@@ -205,7 +229,7 @@ pub async fn load_all(
     mut members: Vec<Member>,
     jobs: usize,
 ) -> Result<Stats> {
-    let stage = stage_schema(schema);
+    let stage = quote(&stage_schema(schema));
     // Les plus gros d'abord : `pop` sert la fin du vecteur.
     members.sort_by_key(|m| m.size);
     let total = members.len();
@@ -213,13 +237,13 @@ pub async fn load_all(
     let next_id = Arc::new(AtomicI32::new(1));
     let done = Arc::new(Mutex::new((0usize, Stats::default())));
 
-    let mut workers = Vec::new();
+    let mut workers = tokio::task::JoinSet::new();
     for _ in 0..jobs.min(total).max(1) {
         let client = db.connect().await?;
         client.batch_execute("SET synchronous_commit = off").await?;
         let (queue, next_id, done, stage) =
             (queue.clone(), next_id.clone(), done.clone(), stage.clone());
-        workers.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 let Some(member) = queue.lock().unwrap().pop() else {
                     return anyhow::Ok(());
@@ -268,10 +292,12 @@ pub async fn load_all(
                     started.elapsed().as_secs_f64()
                 );
             }
-        }));
+        });
     }
-    for w in workers {
-        w.await??;
+    // Au premier échec, l'erreur remonte aussitôt : l'abandon de `workers`
+    // interrompt les autres chargements
+    while let Some(joined) = workers.join_next().await {
+        joined??;
     }
     let stats = done.lock().unwrap().1;
     Ok(stats)
@@ -282,8 +308,18 @@ fn parse_member(member: &Member, next_id: &AtomicI32) -> Result<parse::Batch> {
     let lines = parse::count_lines(&data);
     ensure!(lines.is_multiple_of(2), "nombre de lignes impair ({lines})");
     let lots = i32::try_from(lines / 2)?;
-    let first_id = next_id.fetch_add(lots, Ordering::Relaxed);
-    let batch = parse::parse_file(&data, first_id)?;
+    // Réserve `lots` identifiants, sans laisser le compteur déborder
+    let mut current = next_id.load(Ordering::Relaxed);
+    let first_id = loop {
+        let next = current
+            .checked_add(lots)
+            .ok_or_else(|| anyhow!("dépassement de l'identifiant de mouvement"))?;
+        match next_id.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break current,
+            Err(actual) => current = actual,
+        }
+    };
+    let batch = parse::parse_file(&data, &member.dep, first_id)?;
     ensure!(
         batch.stats.mouvements == lots as u64,
         "nombre de lots incohérent"
@@ -304,20 +340,28 @@ async fn copy_in(client: &Client, sql: &str, data: Vec<u8>) -> Result<u64> {
     Ok(sink.finish().await?)
 }
 
-/// Construit clés et index, puis calcule les statistiques.
+/// Le `VACUUM` d'une table qui vient d'être chargée n'a aucune ligne morte à
+/// retirer des index : le faire en parallèle n'apporterait rien, et réserve de
+/// la mémoire partagée qu'un conteneur limite souvent à 64 Mo (`/dev/shm`).
+const NO_PARALLEL_VACUUM: &str = "SET max_parallel_maintenance_workers = 0";
+
+/// Construit clés et index, puis nettoie les tables et calcule leurs
+/// statistiques. Le `VACUUM` renseigne la carte de visibilité : sans lui, les
+/// index couvrants ne servent pas tant que l'autovacuum n'est pas passé.
 ///
 /// Une file par table : les index d'une même table se construisent l'un après
 /// l'autre, chacun avec plusieurs processus parallèles. Les lancer tous en
 /// même temps est plus lent, les constructions se disputant les processus
 /// parallèles du serveur.
 pub async fn build_indexes(db: &DbConfig, schema: &str) -> Result<()> {
-    let stage = stage_schema(schema);
+    let stage = quote(&stage_schema(schema));
     let lanes = [
         vec![
             format!("CREATE INDEX filiation_mere_idx ON {stage}.filiation (mere) INCLUDE (fille, mouvement_id)"),
             format!("CREATE INDEX filiation_fille_idx ON {stage}.filiation (fille) INCLUDE (mere, mouvement_id)"),
             format!("CREATE INDEX filiation_mouvement_idx ON {stage}.filiation (mouvement_id)"),
-            format!("ANALYZE {stage}.filiation"),
+            NO_PARALLEL_VACUUM.to_string(),
+            format!("VACUUM (ANALYZE) {stage}.filiation"),
         ],
         vec![
             format!("ALTER TABLE {stage}.mouvement ADD CONSTRAINT mouvement_pkey PRIMARY KEY (id)"),
@@ -325,7 +369,8 @@ pub async fn build_indexes(db: &DbConfig, schema: &str) -> Result<()> {
                 "ALTER TABLE {stage}.mouvement ADD CONSTRAINT mouvement_lot_key \
                  UNIQUE (commune, prefixe, dfi_num, lot_num)"
             ),
-            format!("ANALYZE {stage}.mouvement"),
+            NO_PARALLEL_VACUUM.to_string(),
+            format!("VACUUM (ANALYZE) {stage}.mouvement"),
         ],
     ];
     let prefix = format!("{stage}.");
@@ -345,7 +390,9 @@ pub async fn build_indexes(db: &DbConfig, schema: &str) -> Result<()> {
         for sql in lane {
             let started = Instant::now();
             client.batch_execute(&sql).await.with_context(|| sql.clone())?;
-            info!("{} ({:.1} s)", sql.replace(prefix, ""), started.elapsed().as_secs_f64());
+            if sql != NO_PARALLEL_VACUUM {
+                info!("{} ({:.1} s)", sql.replace(prefix, ""), started.elapsed().as_secs_f64());
+            }
         }
         anyhow::Ok(())
     });
@@ -353,20 +400,26 @@ pub async fn build_indexes(db: &DbConfig, schema: &str) -> Result<()> {
     Ok(())
 }
 
-/// Table de géométries utilisée par le géocodage : `Some(nom)` si elle existe
-/// avec les colonnes attendues.
-pub async fn check_parcelles(client: &Client, table: &str) -> Result<Option<String>> {
+/// Décompose la table des parcelles (`schema.table`) en identifiants validés.
+pub fn parse_parcelles(table: &str) -> Result<(&str, &str)> {
     let Some((schema, name)) = table.split_once('.') else {
-        bail!("table de parcelles « {table} » : la forme attendue est schema.table");
+        bail!("table des parcelles « {table} » : la forme attendue est schema.table");
     };
-    check_ident(schema)?;
-    check_ident(name)?;
+    validate_identifier(schema, "schéma de la table des parcelles")?;
+    validate_identifier(name, "table des parcelles")?;
+    Ok((schema, name))
+}
+
+/// Table de géométries utilisée par le géocodage : `Some(nom)` si elle existe
+/// (table, vue ou vue matérialisée) avec les colonnes attendues.
+pub async fn check_parcelles(client: &Client, table: &str) -> Result<Option<String>> {
+    let (schema, name) = parse_parcelles(table)?;
     let n: i64 = client
         .query_one(
-            "SELECT count(*) FROM information_schema.columns \
-             WHERE table_schema = $1 AND table_name = $2 \
-               AND column_name IN ('id', 'geometry', 'valid_from', 'valid_to')",
-            &[&schema, &name],
+            "SELECT count(*) FROM pg_attribute \
+             WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped \
+               AND attname IN ('id', 'geometry', 'valid_from', 'valid_to')",
+            &[&qualified(schema, name)],
         )
         .await?
         .get(0);
@@ -374,13 +427,21 @@ pub async fn check_parcelles(client: &Client, table: &str) -> Result<Option<Stri
 }
 
 fn functions_sql(schema: &str, parcelles: Option<&str>) -> String {
+    let schema = quote(schema);
+    let schema = schema.as_str();
     let mut sql = FONCTIONS_SQL.replace("{schema}", schema);
     match parcelles {
-        Some(parcelles) => sql.push_str(
-            &GEOCODAGE_SQL
-                .replace("{schema}", schema)
-                .replace("{parcelles}", parcelles),
-        ),
+        Some(parcelles) => {
+            let table = match parcelles.split_once('.') {
+                Some((schema, name)) => qualified(schema, name),
+                None => quote(parcelles),
+            };
+            sql.push_str(
+                &GEOCODAGE_SQL
+                    .replace("{schema}", schema)
+                    .replace("{parcelles}", &table),
+            )
+        }
         // Sans table des parcelles, une fonction de géocodage installée par
         // un import précédent ne pourrait plus répondre
         None => sql.push_str(&format!(
@@ -392,17 +453,15 @@ fn functions_sql(schema: &str, parcelles: Option<&str>) -> String {
 
 /// (Ré)installe les fonctions SQL sans toucher aux données.
 pub async fn install_functions(
-    client: &Client,
+    client: &mut Client,
     schema: &str,
     parcelles: Option<&str>,
 ) -> Result<()> {
-    client
-        .batch_execute(&format!(
-            "BEGIN;\n{}\nCOMMIT;",
-            functions_sql(schema, parcelles)
-        ))
+    let tx = client.transaction().await?;
+    tx.batch_execute(&functions_sql(schema, parcelles))
         .await
         .context("installation des fonctions SQL")?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -427,7 +486,10 @@ pub async fn swap(
     parcelles: Option<&str>,
     record: &ImportRecord<'_>,
 ) -> Result<()> {
-    let stage = stage_schema(schema);
+    // Les noms nus servent de littéraux au bloc DO, les noms cités de cibles
+    let (schema_name, stage_name) = (schema, stage_schema(schema));
+    let (schema, stage) = (quote(schema), quote(&stage_name));
+    let journal = qualified(schema_name, JOURNAL);
     let tx = client.transaction().await?;
     tx.batch_execute(&format!(
         "CREATE SCHEMA IF NOT EXISTS {schema};
@@ -442,10 +504,11 @@ pub async fn swap(
                             CASE WHEN x.grantee = 0 THEN 'PUBLIC'
                                  ELSE quote_ident(pg_get_userbyid(x.grantee)) END AS grantee
                      FROM pg_class c, aclexplode(c.relacl) x
-                     WHERE c.oid = to_regclass('{schema}.' || t) AND x.grantee <> c.relowner
+                     WHERE c.oid = to_regclass(format('%I.%I', '{schema_name}', t))
+                       AND x.grantee <> c.relowner
                  LOOP
-                     EXECUTE format('GRANT %s ON {stage}.%I TO %s%s',
-                         a.privilege_type, t, a.grantee,
+                     EXECUTE format('GRANT %s ON %I.%I TO %s%s',
+                         a.privilege_type, '{stage_name}', t, a.grantee,
                          CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
                  END LOOP;
              END LOOP;
@@ -456,7 +519,7 @@ pub async fn swap(
          ALTER TABLE {stage}.filiation SET SCHEMA {schema};
          ALTER TABLE {stage}.nature SET SCHEMA {schema};
          DROP SCHEMA {stage};
-         CREATE TABLE IF NOT EXISTS {schema}.{JOURNAL} (
+         CREATE TABLE IF NOT EXISTS {journal} (
              import_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
              millesime   date        NOT NULL,
              empreinte   text        NOT NULL,
@@ -471,12 +534,12 @@ pub async fn swap(
         "bascule des tables (si un objet dépend des anciennes tables, supprimez-le ou \
          recréez-le après l'import ; les nouvelles tables restent dans le schéma de travail)",
     )?;
-    tx.batch_execute(&functions_sql(schema, parcelles))
+    tx.batch_execute(&functions_sql(schema_name, parcelles))
         .await
         .context("installation des fonctions SQL")?;
     tx.execute(
         &format!(
-            "INSERT INTO {schema}.{JOURNAL} (millesime, empreinte, started_at, finished_at, version, report) \
+            "INSERT INTO {journal} (millesime, empreinte, started_at, finished_at, version, report) \
              VALUES ($1::text::date, $2, $3::text::timestamptz, clock_timestamp(), $4, $5::text::jsonb)"
         ),
         &[

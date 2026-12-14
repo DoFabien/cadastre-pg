@@ -301,12 +301,12 @@ La connexion se règle comme pour l'import du cadastre (options `--host`, `--dat
 | `--parcelles cadastre.edi_parcelles` | Table historisée des parcelles utilisée par le géocodage |
 | `--cache-dir dfi-archives` | Répertoire des téléchargements et des extractions 7z |
 | `--purge` | Supprime en fin d'import les archives téléchargées et les extractions 7z (jamais les archives `--zip`) |
-| `--jobs 8` | Fichiers départementaux chargés en parallèle |
+| `--jobs 8` | Fichiers départementaux chargés en parallèle, chacun en mémoire avec ses flux de chargement : compter jusqu'à 200 Mo par fichier, soit environ 1,5 Go à 8 |
 | `--unlogged` | Tables non journalisées : import presque deux fois plus rapide, mais PostgreSQL les vide après un arrêt brutal du serveur ; l'import suivant les recharge |
 | `--force` | Réimporte le millésime déjà en place |
 | `--allow-partial` | Accepte un millésime où des départements manquent |
 
-Chaque millésime DFI est un historique complet : l'import **remplace** le précédent. Les tables sont chargées et indexées dans le schéma `<schéma>_import`, puis basculées dans le schéma cible en une transaction ; les lectures ne sont jamais interrompues. Les droits accordés (`GRANT`) sur les tables remplacées sont reportés sur les nouvelles. Un seul import DFI à la fois par schéma.
+Chaque millésime DFI est un historique complet : l'import **remplace** le précédent. Les tables sont chargées et indexées dans le schéma `<schéma>_import`, puis basculées dans le schéma cible en une transaction : une lecture voit l'ancien millésime ou le nouveau, jamais des tables vides ou partielles. La bascule attend la fin des lectures en cours, et les lectures suivantes attendent la bascule. Un schéma `<schéma>_import` qui ne vient pas d'un import DFI n'est jamais supprimé : l'import est refusé. Les droits accordés (`GRANT`) sur les tables remplacées sont reportés sur les nouvelles. Un seul import DFI à la fois par schéma.
 
 Un millésime déjà en place n'est pas rechargé : il est reconnu avant tout téléchargement si le serveur annonce les mêmes archives (adresse, taille, `ETag`, date de modification) que lors de l'import, sinon à l'empreinte des archives. Seul le dernier import compte : revenir à un millésime antérieur le recharge.
 
@@ -342,7 +342,7 @@ SELECT * FROM dfi.ancetres('90001000AH0014');
 SELECT * FROM dfi.geocode('900010000D0095');
 ```
 
-`descendants` et `ancetres` renvoient chaque parcelle liée, le nombre de mouvements qui la sépare de la parcelle demandée, et le mouvement concerné.
+`descendants` et `ancetres` renvoient chaque parcelle liée, le nombre de mouvements qui la sépare de la parcelle demandée, et le mouvement concerné. Un second argument limite la profondeur (100 par défaut) : `dfi.descendants('900010000D0095', 1)` ne renvoie que les filles.
 
 `geocode` renvoie une ligne : `parcelle, methode, geom, sources, niveau, complet, deborde`. Elle essaie dans l'ordre :
 

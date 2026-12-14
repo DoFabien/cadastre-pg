@@ -33,11 +33,13 @@ serde_json.workspace = true
 # Import DFI : téléchargement sur data.gouv.fr (TLS par rustls + ring, comme
 # la connexion PostgreSQL) et lecture des archives zip et 7z
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "deflate"] }
 
 [dev-dependencies]
 criterion.workspace = true
+# Écriture d'une archive 7z de test
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "deflate", "compress"] }
 
 [[bench]]
 name = "pipeline"

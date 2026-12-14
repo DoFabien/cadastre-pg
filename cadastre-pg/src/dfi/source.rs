@@ -181,6 +181,16 @@ pub async fn open(client: &reqwest::Client, m: &Millesime) -> Result<Vec<Remote>
         "aucune archive du millésime {} n'est téléchargeable",
         m.label()
     );
+    // Deux archives de même nom s'écriraient dans le même fichier
+    for (i, remote) in remotes.iter().enumerate() {
+        if let Some(other) = remotes[..i].iter().find(|r| r.name == remote.name) {
+            bail!(
+                "deux archives portent le même nom local : {} et {}",
+                other.source.url,
+                remote.source.url
+            );
+        }
+    }
     Ok(remotes)
 }
 
@@ -317,8 +327,12 @@ const SEVEN_ZIP_MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 pub fn is_seven_zip(path: &Path) -> Result<bool> {
     let mut file = File::open(path).with_context(|| format!("ouverture de {}", path.display()))?;
     let mut magic = [0u8; 6];
-    let n = file.read(&mut magic)?;
-    Ok(&magic[..n] == SEVEN_ZIP_MAGIC)
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == SEVEN_ZIP_MAGIC),
+        // Fichier plus court que la signature
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("lecture de {}", path.display())),
+    }
 }
 
 /// Inventorie les fichiers `dfiano-dep<DDD>-<JJMMAAAA>.txt` des archives.
@@ -460,10 +474,16 @@ fn extract_seven_zip(path: &Path, work_dir: &Path) -> Result<Vec<PathBuf>> {
 /// Répertoire d'extraction d'une archive 7z dans `work_dir`.
 pub fn seven_zip_dir(path: &Path, work_dir: &Path) -> Result<PathBuf> {
     let stem = path.file_name().unwrap_or_default().to_string_lossy();
-    let size = std::fs::metadata(path)
-        .with_context(|| format!("ouverture de {}", path.display()))?
-        .len();
-    Ok(work_dir.join(format!("{stem}-{size}")))
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("ouverture de {}", path.display()))?;
+    // La date de modification distingue une archive remplacée par une autre
+    // de même nom et de même taille
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Ok(work_dir.join(format!("{stem}-{}-{modified}", meta.len())))
 }
 
 /// Dernier composant d'un nom d'entrée 7z, s'il s'agit d'un `.zip` ou d'un
@@ -478,10 +498,18 @@ fn seven_zip_entry_name(name: &str) -> Option<&str> {
     (safe && (lower.ends_with(".zip") || lower.ends_with(".txt"))).then_some(base)
 }
 
-/// `dossier/dfiano-dep900-01102026.txt` → ("900", 2026, 10).
+/// `dossier/dfiano-dep900-01102026.txt` → ("900", 2026, 10). La casse et le
+/// séparateur de répertoires (`/` ou `\`) sont indifférents ; le département
+/// est rendu en majuscules (`2A0`).
 fn parse_member_name(name: &str) -> Option<(String, u16, u8)> {
-    let base = name.rsplit('/').next()?;
-    let rest = base.strip_prefix("dfiano-dep")?.strip_suffix(".txt")?;
+    const PREFIX: &str = "dfiano-dep";
+    const SUFFIX: &str = ".txt";
+    let base = name.rsplit(['/', '\\']).next()?;
+    let (prefix, rest) = base.split_at_checked(PREFIX.len())?;
+    let (rest, suffix) = rest.split_at_checked(rest.len().checked_sub(SUFFIX.len())?)?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) || !suffix.eq_ignore_ascii_case(SUFFIX) {
+        return None;
+    }
     let (dep, date) = rest.split_once('-')?;
     if dep.len() != 3 || date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -490,7 +518,7 @@ fn parse_member_name(name: &str) -> Option<(String, u16, u8)> {
     let annee: u16 = date[4..8].parse().ok()?;
     (1..=12)
         .contains(&mois)
-        .then(|| (dep.to_string(), annee, mois))
+        .then(|| (dep.to_ascii_uppercase(), annee, mois))
 }
 
 /// Les 101 départements attendus, sous la forme utilisée dans les noms de
@@ -539,13 +567,19 @@ pub fn millesime_of_members(members: &[Member]) -> Result<(u16, u8)> {
     Ok(situation(newest))
 }
 
+/// Préallocation maximale à la lecture d'un fichier départemental (les plus
+/// gros font une centaine de mégaoctets).
+const MAX_PREALLOCATION: u64 = 256 << 20;
+
 /// Lit intégralement un fichier départemental.
 pub fn read_member(m: &Member) -> Result<Vec<u8>> {
     let data = match &m.location {
         Location::Zip { archive, index } => {
             let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
             let mut entry = zip.by_index(*index)?;
-            let mut data = Vec::with_capacity(entry.size() as usize);
+            // La taille déclarée par l'archive n'est qu'une indication : une
+            // valeur aberrante ne doit pas décider d'une allocation
+            let mut data = Vec::with_capacity(entry.size().min(MAX_PREALLOCATION) as usize);
             entry.read_to_end(&mut data)?;
             data
         }
@@ -565,8 +599,9 @@ pub fn fingerprint(archives: &[PathBuf]) -> Result<String> {
     sorted.sort_by_key(|p| p.file_name().map(|n| n.to_os_string()));
     let mut hasher = blake3::Hasher::new();
     for path in sorted {
-        let mut file = File::open(path)?;
-        std::io::copy(&mut file, &mut hasher)?;
+        let context = || format!("lecture de {}", path.display());
+        let mut file = File::open(path).with_context(context)?;
+        std::io::copy(&mut file, &mut hasher).with_context(context)?;
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -637,6 +672,13 @@ mod tests {
             parse_member_name("dossier/dfiano-dep2A0-02102026.txt"),
             Some(("2A0".into(), 2026, 10))
         );
+        // Zip produit sous Windows, casse quelconque
+        assert_eq!(
+            parse_member_name("dossier\\DFIANO-DEP2a0-02102026.TXT"),
+            Some(("2A0".into(), 2026, 10))
+        );
+        assert_eq!(parse_member_name("dfiano-dép900-01102026.txt"), None);
+        assert_eq!(parse_member_name(".txt"), None);
         assert_eq!(parse_member_name("lisezmoi.txt"), None);
         assert_eq!(parse_member_name("dfiano-dep900-0110202.txt"), None);
     }

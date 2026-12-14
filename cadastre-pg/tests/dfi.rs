@@ -38,6 +38,14 @@ fn archive(dir: &Path, name: &str, suite: bool) -> PathBuf {
         // 2010 : D0212 passe au domaine public
         line("0000300", "00001", 1, "20100102", 1, &[" D0212"]),
         line("0000300", "00001", 1, "20100102", 2, &[]),
+        // 2012 : D0500 divisée en D0501 et D0502, puis D0502 passe au domaine public
+        line("0000500", "00001", 1, "20120305", 1, &[" D0500"]),
+        line("0000500", "00001", 1, "20120305", 2, &[" D0501", " D0502"]),
+        line("0000501", "00001", 1, "20130610", 1, &[" D0502"]),
+        line("0000501", "00001", 1, "20130610", 2, &[]),
+        // 2025 : D0700 divisée en D0701 et D0702, trop récentes pour le cadastre
+        line("0000700", "00001", 5, "20250115", 1, &[" D0700"]),
+        line("0000700", "00001", 5, "20250115", 2, &[" D0701", " D0702"]),
     ]
     .concat();
     if suite {
@@ -112,7 +120,9 @@ async fn dfi_import_and_sql_functions() {
                  ('900010000D0300', 'POLYGON((1 0,2 0,2 1,1 1,1 0))', '2017-02-13', '2020-01-01'),
                  ('900010000D0300', NULL, '2020-01-01', NULL),
                  ('900010000D0213', NULL, '2017-02-13', '2018-01-01'),
-                 ('900010000D0212', 'POLYGON((0 0,1 0,1 1,0 1,0 0))', '2017-02-13', '2018-01-01');
+                 ('900010000D0212', 'POLYGON((0 0,1 0,1 1,0 1,0 0))', '2017-02-13', '2018-01-01'),
+                 ('900010000D0501', 'POLYGON((5 0,6 0,6 1,5 1,5 0))', '2017-02-13', NULL),
+                 ('900010000D0700', 'POLYGON((7 0,9 0,9 1,7 1,7 0))', '2017-02-13', NULL);
              -- Le schéma accueille déjà le journal de l'import du cadastre
              CREATE SCHEMA {SCHEMA};
              CREATE TABLE {SCHEMA}._imports (import_id bigint PRIMARY KEY, millesime date NOT NULL);"
@@ -141,14 +151,38 @@ async fn dfi_import_and_sql_functions() {
         .await
         .unwrap();
 
+    // Un schéma <schéma>_import qui ne vient pas d'un import n'est pas supprimé
+    client
+        .batch_execute(&format!("CREATE SCHEMA {SCHEMA}_import"))
+        .await
+        .unwrap();
+    let error = dfi::import(&options(&dir, zip.clone())).await.unwrap_err();
+    assert!(
+        error.to_string().contains("ne vient pas d'un import DFI"),
+        "{error:#}"
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {SCHEMA}_import"))
+        .await
+        .unwrap();
+
+    // Sans --allow-partial, un millésime incomplet est refusé
+    let mut complete = options(&dir, zip.clone());
+    complete.allow_partial = false;
+    let error = dfi::import(&complete).await.unwrap_err();
+    assert!(
+        error.to_string().contains("départements absents"),
+        "{error:#}"
+    );
+
     // Premier import
     let report = dfi::import(&options(&dir, zip.clone())).await.unwrap();
     assert!(!report.already_imported);
     assert_eq!(report.millesime, "2026-10");
     assert_eq!(report.files, 1);
     assert_eq!(report.missing_deps.len(), 100);
-    assert_eq!((report.stats.mouvements, report.stats.filiations), (3, 5));
-    assert_eq!(report.stats.sans_fille, 1);
+    assert_eq!((report.stats.mouvements, report.stats.filiations), (6, 10));
+    assert_eq!(report.stats.sans_fille, 2);
     assert_eq!(
         report.geocoding.as_deref(),
         Some("test_dfi_parcelles.parcelles")
@@ -204,6 +238,61 @@ async fn dfi_import_and_sql_functions() {
     assert!(row.get::<_, bool>(2));
     assert!(row.get::<_, bool>(3));
     assert_eq!(row.get::<_, f64>(4), 2.0);
+
+    // Profondeur limitée : rien à 0, les filles seules à 1
+    for (profondeur, attendu) in [(0, 0), (1, 2), (2, 3)] {
+        let found = rows(
+            &client,
+            &format!("SELECT parcelle FROM {SCHEMA}.descendants('900010000D0095', {profondeur})"),
+        )
+        .await;
+        assert_eq!(found.len(), attendu, "profondeur {profondeur}");
+    }
+
+    // Une branche passe au domaine public : géométrie incomplète, sans débord
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT methode, sources, complet, deborde, ST_Area(geom)
+                 FROM {SCHEMA}.geocode('900010000D0500')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "descendants");
+    assert_eq!(row.get::<_, Vec<String>>(1), ["900010000D0501"]);
+    assert!(!row.get::<_, bool>(2) && !row.get::<_, bool>(3));
+    assert_eq!(row.get::<_, f64>(4), 1.0);
+
+    // Parcelle trop récente : géométrie de la mère, qui déborde (division)
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT methode, sources, complet, deborde, ST_Area(geom)
+                 FROM {SCHEMA}.geocode('900010000D0701')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "ancetres");
+    assert_eq!(row.get::<_, Vec<String>>(1), ["900010000D0700"]);
+    assert!(row.get::<_, bool>(2) && row.get::<_, bool>(3));
+    assert_eq!(row.get::<_, f64>(4), 2.0);
+
+    // Parcelle inconnue : rien
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT methode IS NULL AND geom IS NULL AND sources IS NULL
+                 FROM {SCHEMA}.geocode('900010000D9999')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
 
     // Géocodage direct : la version la plus récente qui a une géométrie
     let row = client
@@ -272,7 +361,7 @@ async fn dfi_import_and_sql_functions() {
     let suite = archive(&dir, "dfi-test-suite.zip", true);
     let report = dfi::import(&options(&dir, suite)).await.unwrap();
     assert!(!report.already_imported);
-    assert_eq!(report.stats.mouvements, 4);
+    assert_eq!(report.stats.mouvements, 7);
     assert_eq!(rows(&client, &descendants_of_d0300).await.len(), 2);
 
     // … et revenir à la première n'est pas « déjà importé » : seul le dernier
@@ -291,6 +380,32 @@ async fn dfi_import_and_sql_functions() {
     assert!(!report.already_imported);
     assert_eq!(imports(&client).await, 5);
 
+    // Un schéma dont le nom est un mot réservé de SQL
+    let mut reserved = options(&dir, archive(&dir, "dfi-test-order.zip", false));
+    reserved.schema = "order".into();
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS \"order\" CASCADE; DROP SCHEMA IF EXISTS order_import CASCADE",
+        )
+        .await
+        .unwrap();
+    let report = dfi::import(&reserved).await.unwrap();
+    assert!(report.geocoding.is_some());
+    assert_eq!(
+        rows(
+            &client,
+            "SELECT parcelle FROM \"order\".descendants('900010000D0095')"
+        )
+        .await
+        .len(),
+        3
+    );
+    assert!(dfi::import(&reserved).await.unwrap().already_imported);
+    client
+        .batch_execute("DROP SCHEMA \"order\" CASCADE")
+        .await
+        .unwrap();
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -301,5 +416,48 @@ async fn invalid_schema_is_refused() {
     options.schema = "Dfi; DROP".into();
     options.db.host = "hote.invalide".into();
     let error = format!("{:#}", dfi::import(&options).await.unwrap_err());
-    assert!(error.contains("identifiant SQL invalide"), "{error}");
+    assert!(error.contains("schéma invalide"), "{error}");
+
+    // De même pour la table des parcelles
+    options.schema = SCHEMA.into();
+    options.parcelles = "sans_schema".into();
+    let error = format!("{:#}", dfi::import(&options).await.unwrap_err());
+    assert!(error.contains("schema.table"), "{error}");
+}
+
+/// La DGFiP a publié des 7z nommés `.zip`, contenant un zip par département
+#[test]
+fn seven_zip_named_zip_is_inventoried() {
+    use cadastre_pg::dfi::source;
+
+    let dir = std::env::temp_dir().join(format!("cadastre-pg-dfi-7z-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inner = archive(&dir, "dfiano-dep900-01102026.zip", false);
+    let seven = dir.join("livraison.zip");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&seven).unwrap();
+    writer
+        .push_archive_entry(
+            sevenz_rust2::ArchiveEntry::from_path(
+                &inner,
+                "dossier/dfiano-dep900-01102026.zip".to_string(),
+            ),
+            Some(std::fs::File::open(&inner).unwrap()),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+    assert!(source::is_seven_zip(&seven).unwrap());
+    assert!(!source::is_seven_zip(&inner).unwrap());
+
+    let work = dir.join("7z");
+    let members = source::list_members(std::slice::from_ref(&seven), &work).unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!((members[0].dep.as_str(), members[0].mois), ("900", 10));
+    assert_eq!(source::millesime_of_members(&members).unwrap(), (2026, 10));
+    let data = source::read_member(&members[0]).unwrap();
+    assert!(data.starts_with(b"900;001;000;0000150;1;19890807;"));
+    // L'extraction est réutilisée d'une exécution à l'autre
+    assert_eq!(source::list_members(&[seven], &work).unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

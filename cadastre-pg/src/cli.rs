@@ -116,7 +116,7 @@ struct DfiImportArgs {
     target: DfiSchemaArgs,
 
     /// Millésime à télécharger (AAAA-MM, voir « dfi millesimes ») ; le plus récent par défaut
-    #[arg(long, value_name = "AAAA-MM")]
+    #[arg(long, value_name = "AAAA-MM", conflicts_with = "zips")]
     millesime: Option<String>,
 
     /// Archive DFI locale (zip ou 7z) à importer au lieu de télécharger (répétable)
@@ -744,6 +744,73 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dfi_subcommands() {
+        let parse = |args: &[&'static str]| {
+            Cli::try_from_args(["cadastre-pg"].into_iter().chain(args.iter().copied()))
+        };
+
+        // Import : valeurs par défaut
+        let Some(Command::Dfi(DfiCommand::Import(args))) =
+            parse(&["dfi", "import"]).unwrap().command
+        else {
+            panic!("« dfi import » attendu");
+        };
+        assert_eq!(args.target.schema, "dfi");
+        assert_eq!(args.target.parcelles, "cadastre.edi_parcelles");
+        assert!(args.zips.is_empty() && !args.purge && !args.force && !args.unlogged);
+
+        // Import : ses options, connexion comprise
+        let Some(Command::Dfi(DfiCommand::Import(args))) = parse(&[
+            "dfi",
+            "import",
+            "--schema",
+            "x",
+            "--zip",
+            "a.zip",
+            "--zip",
+            "b.7z",
+            "--jobs",
+            "0",
+            "--unlogged",
+            "--host",
+            "h",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("« dfi import » attendu");
+        };
+        let options = args.into_options().unwrap();
+        assert_eq!(options.zips.len(), 2);
+        assert_eq!(
+            (options.schema.as_str(), options.jobs, options.unlogged),
+            ("x", 1, true)
+        );
+        assert_eq!(options.db.host, "h");
+
+        assert!(matches!(
+            parse(&["dfi", "millesimes"]).unwrap().command,
+            Some(Command::Dfi(DfiCommand::Millesimes))
+        ));
+        assert!(matches!(
+            parse(&["dfi", "fonctions", "--parcelles", "a.b"])
+                .unwrap()
+                .command,
+            Some(Command::Dfi(DfiCommand::Fonctions(_)))
+        ));
+        assert!(parse(&["dfi"]).is_err());
+        // Un millésime se télécharge, une archive locale non
+        assert!(parse(&["dfi", "import", "--millesime", "2026-10", "--zip", "a.zip"]).is_err());
+        // Une option de connexion placée avant « dfi » serait acceptée puis ignorée
+        let error = parse(&["--host", "h", "dfi", "import"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("--host") && error.contains("dfi"), "{error}");
+        assert!(parse(&["-q", "dfi", "millesimes"]).is_ok());
     }
 
     #[test]

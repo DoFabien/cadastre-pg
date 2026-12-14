@@ -93,8 +93,9 @@ pub async fn install_functions(
     schema: &str,
     parcelles: &str,
 ) -> Result<Option<String>> {
-    load::check_ident(schema)?;
-    let client = db.connect().await?;
+    load::check_schema(schema)?;
+    load::parse_parcelles(parcelles)?;
+    let mut client = db.connect().await?;
     let exists: bool = client
         .query_one(
             "SELECT to_regclass($1) IS NOT NULL",
@@ -107,7 +108,7 @@ pub async fn install_functions(
         "aucun import DFI dans le schéma {schema} : lancez d'abord « cadastre-pg dfi import »"
     );
     let parcelles = parcelles_table(&client, parcelles).await?;
-    load::install_functions(&client, schema, parcelles.as_deref()).await?;
+    load::install_functions(&mut client, schema, parcelles.as_deref()).await?;
     Ok(parcelles)
 }
 
@@ -126,7 +127,8 @@ async fn parcelles_table(client: &Client, parcelles: &str) -> Result<Option<Stri
 /// remplace l'import précédent du schéma.
 pub async fn import(options: &DfiOptions) -> Result<DfiReport> {
     let schema = options.schema.as_str();
-    load::check_ident(schema)?;
+    load::check_schema(schema)?;
+    load::parse_parcelles(&options.parcelles)?;
     ensure!(options.jobs >= 1, "--jobs doit valoir au moins 1");
     ensure!(
         options.zips.is_empty() || options.millesime.is_none(),
@@ -303,7 +305,7 @@ async fn load_archives(
     let t = Instant::now();
     load::prepare_stage(client, schema, options.unlogged).await?;
     info!("chargement ({} connexions)…", options.jobs);
-    report.stats = load::load_all(&options.db, schema, members.clone(), options.jobs).await?;
+    report.stats = load::load_all(&options.db, schema, members, options.jobs).await?;
     report.load_secs = t.elapsed().as_secs_f64();
 
     // 4. Index
@@ -316,7 +318,7 @@ async fn load_archives(
     let stats = &report.stats;
     let journal = json!({
         "archives": archives.iter().map(|p| p.file_name().map(|n| n.to_string_lossy())).collect::<Vec<_>>(),
-        "fichiers": members.len(),
+        "fichiers": report.files,
         "departements_absents": report.missing_deps,
         "lignes": stats.lignes,
         "mouvements": stats.mouvements,
@@ -378,6 +380,9 @@ fn purge(archives: &[PathBuf], download_dir: Option<&Path>, seven_zip_dir: &Path
     }
     // Répertoires devenus vides : laissés en place s'ils contiennent autre chose
     let _ = std::fs::remove_dir(seven_zip_dir);
+    if let Some(cache_dir) = seven_zip_dir.parent() {
+        let _ = std::fs::remove_dir(cache_dir);
+    }
     Ok(())
 }
 
@@ -440,4 +445,40 @@ pub fn render_report(report: &DfiReport) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_removes_downloads_and_their_extractions_only() {
+        let root =
+            std::env::temp_dir().join(format!("cadastre-pg-dfi-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        let (downloads, seven) = (cache.join("2026-10"), cache.join("7z"));
+        std::fs::create_dir_all(&downloads).unwrap();
+        // Archive 7z téléchargée et son extraction
+        let archive = downloads.join("livraison_7z");
+        std::fs::write(&archive, b"7z\xbc\xaf\x27\x1c suite").unwrap();
+        let extraction = source::seven_zip_dir(&archive, &seven).unwrap();
+        std::fs::create_dir_all(&extraction).unwrap();
+        std::fs::write(extraction.join("dfiano-dep900-01102026.txt"), b"x").unwrap();
+        // Archive locale (--zip), plus courte qu'une signature : jamais supprimée
+        let local = root.join("local.zip");
+        std::fs::write(&local, b"PK").unwrap();
+
+        purge(&[archive, local.clone()], Some(&downloads), &seven).unwrap();
+        assert!(!cache.exists(), "le cache vide devait disparaître");
+        assert!(local.exists());
+
+        // Un cache qui contient autre chose reste en place
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(cache.join("autre"), b"x").unwrap();
+        purge(&[], Some(&downloads), &seven).unwrap();
+        assert!(!downloads.exists() && cache.join("autre").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

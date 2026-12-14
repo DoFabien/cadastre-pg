@@ -46,7 +46,7 @@ BEGIN
         FROM r
         JOIN {schema}.filiation f ON f.mere = r.id
         JOIN {schema}.mouvement m ON m.id = f.mouvement_id
-        WHERE NOT r.geo AND r.niv < profondeur_max
+        WHERE NOT r.geo AND r.niv < profondeur_max AND f.fille IS DISTINCT FROM r.id
     ),
     src AS (
         SELECT r.id, min(r.niv) AS niv, bool_or(r.deb) AS deb FROM r WHERE r.geo GROUP BY r.id
@@ -87,7 +87,7 @@ BEGIN
         FROM r
         JOIN {schema}.filiation f ON f.fille = r.id
         JOIN {schema}.mouvement m ON m.id = f.mouvement_id
-        WHERE NOT r.geo AND r.niv < profondeur_max
+        WHERE NOT r.geo AND r.niv < profondeur_max AND f.mere IS DISTINCT FROM r.id
     ),
     src AS (
         SELECT r.id, min(r.niv) AS niv, bool_or(r.deb) AS deb FROM r WHERE r.geo GROUP BY r.id
