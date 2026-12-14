@@ -40,8 +40,9 @@ use parser::vec::{GeometryLink, ParsedVec, RawFeature};
 ///
 /// # Errors
 ///
-/// Retourne une erreur si l'archive est illisible, incomplète (THF, GEO ou VEC
-/// absent) ou si sa projection est inconnue. Une géométrie individuellement
+/// Retourne une erreur si l'archive est illisible, incomplète (GEO ou VEC
+/// absent) ou si sa projection est inconnue. Un THF absent n'est pas une erreur
+/// (voir [`ParseResult::thf_missing`]). Une géométrie individuellement
 /// inexploitable ne fait pas échouer le parsing : l'objet est restitué sans
 /// géométrie et la raison est listée dans [`ParseResult::errors`].
 pub fn parse(archive_path: &Path) -> Result<ParseResult, EdigeoError> {
@@ -53,7 +54,7 @@ pub fn parse(archive_path: &Path) -> Result<ParseResult, EdigeoError> {
 
 /// Parse le contenu d'une archive EDIGEO déjà extraite en mémoire
 pub fn parse_archive(archive: &EdigeoArchive) -> Result<ParseResult, EdigeoError> {
-    let thf = parser::thf::parse(&archive.thf);
+    let thf = parser::thf::parse(archive.thf.as_deref().unwrap_or_default());
     let projection = parser::geo::parse(&archive.geo)?;
     let (qal, _, _) = thf.encoding.decode(&archive.qal);
     let quality = parser::qal::parse(&qal);
@@ -110,6 +111,7 @@ pub fn parse_archive(archive: &EdigeoArchive) -> Result<ParseResult, EdigeoError
         relations,
         projection,
         year: thf.year,
+        thf_missing: archive.thf.is_none(),
         archive: None,
         errors,
     })

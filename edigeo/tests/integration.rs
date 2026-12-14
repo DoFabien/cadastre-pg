@@ -349,6 +349,41 @@ fn object_with_unusable_outline_is_kept_without_geometry() {
 }
 
 #[test]
+fn archive_without_thf_reads_like_with_it() {
+    // Seuls l'encodage et l'année viennent du THF : sans lui, l'encodage par
+    // défaut est celui que déclarent les archives de la DGFiP (CSET IRV)
+    let path = fixture("2026-09/edigeo-39001000AB01.tar.bz2");
+    let mut archive = edigeo::archive::extract(&path).unwrap();
+    let with = edigeo::parse_archive(&archive).unwrap();
+    assert!(archive.thf.take().is_some());
+    let without = edigeo::parse_archive(&archive).unwrap();
+
+    assert!(!with.thf_missing);
+    assert!(without.thf_missing);
+    assert_eq!(with.year, Some(2025));
+    assert_eq!(without.year, None);
+    assert_eq!(with.feature_types(), without.feature_types());
+    for feature_type in with.feature_types() {
+        assert_eq!(with.features[feature_type], without.features[feature_type]);
+    }
+    assert_eq!(with.relations, without.relations);
+}
+
+#[test]
+fn real_archive_without_thf_is_read() {
+    // Livrée sans THF par la DGFiP (millésime 2026-09) : sa commune restait figée
+    let result = parse("sans-thf/edigeo-51460000ZP01.tar.bz2");
+    assert!(result.thf_missing);
+    assert_eq!(result.year, None);
+    let parcelles = &result.features["PARCELLE_id"];
+    assert_eq!(parcelles.len(), 18);
+    assert!(parcelles.iter().all(|p| p.id.starts_with("460000ZP")));
+    assert!(parcelles.iter().all(|p| p.geometry.is_some()));
+    assert_eq!(result.features["SECTION_id"].len(), 1);
+    assert_eq!(result.features["BATIMENT_id"].len(), 10);
+}
+
+#[test]
 fn unreadable_archive_is_an_error() {
     assert!(edigeo::parse(Path::new("absent.tar.bz2")).is_err());
     assert!(edigeo::parse(&fixture("../integration.rs")).is_err());

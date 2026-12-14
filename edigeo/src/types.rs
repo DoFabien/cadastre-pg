@@ -22,6 +22,10 @@ pub struct ParseResult {
     /// Année de l'export (champ `TDASD` du fichier THF), si lisible
     pub year: Option<u16>,
 
+    /// L'archive n'a pas de fichier THF : ses données ont été lues avec
+    /// l'encodage par défaut (ISO-8859-15) et [`ParseResult::year`] est inconnue
+    pub thf_missing: bool,
+
     /// Identité de l'archive déduite de son nom (département, commune, feuille),
     /// si le nom suit la convention `edigeo-<commune><préfixe><section><feuille>`
     pub archive: Option<ArchiveName>,

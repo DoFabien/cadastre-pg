@@ -37,6 +37,8 @@ pub struct ArchiveRows {
     pub without_geometry: Vec<String>,
     /// Objets anonymes écartés parce que leur contour est inexploitable
     pub rejected: Vec<String>,
+    /// L'archive n'a pas de fichier THF (lue avec l'encodage par défaut)
+    pub thf_missing: bool,
     /// Valeurs d'attributs non convertibles dans le type demandé (remplacées par NULL)
     pub bad_values: usize,
     /// Pour chaque colonne concernée (`table.colonne`), un exemple de valeur non convertible
@@ -86,6 +88,7 @@ impl Encoder {
                 .collect(),
             without_geometry,
             rejected,
+            thf_missing: parsed.thf_missing,
             bad_values: 0,
             bad_value_examples: BTreeMap::new(),
         };

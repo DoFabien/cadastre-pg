@@ -468,6 +468,13 @@ pub fn render_report(report: &ImportReport) -> String {
             report.objects_without_geometry
         );
     }
+    if report.archives_without_thf > 0 {
+        let _ = writeln!(
+            out,
+            "{} archive(s) sans fichier THF de la DGFiP, lue(s) avec l'encodage par défaut (détail avec -v)",
+            report.archives_without_thf
+        );
+    }
     if report.rejected_objects > 0 {
         let _ = writeln!(
             out,

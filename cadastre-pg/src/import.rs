@@ -104,6 +104,8 @@ pub struct ImportReport {
     pub objects_without_geometry: usize,
     /// Objets anonymes écartés parce que leur contour est inexploitable
     pub rejected_objects: usize,
+    /// Archives intégrées sans fichier THF, lues avec l'encodage par défaut
+    pub archives_without_thf: usize,
     /// Attributs non convertibles dans le type demandé (remplacés par NULL)
     pub bad_values: usize,
     /// Colonnes concernées (`table.colonne`), avec un exemple de valeur refusée
@@ -515,6 +517,10 @@ async fn import_locked(
             for message in &rows.without_geometry {
                 debug!(archive = %file.name, "objet conservé sans son contour : {message}");
             }
+            if rows.thf_missing {
+                report.archives_without_thf += 1;
+                debug!(archive = %file.name, "archive sans fichier THF, lue avec l'encodage par défaut");
+            }
             report.rejected_objects += rows.rejected.len();
             for message in &rows.rejected {
                 debug!(archive = %file.name, "objet ignoré : {message}");
@@ -745,7 +751,7 @@ mod tests {
     fn archives_are_found_recursively_and_sorted() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../edigeo/tests/fixtures");
         let all = find_archives(&fixtures).unwrap();
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 16);
         assert!(all.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(find_archives(&all[0]).unwrap(), vec![all[0].clone()]);
         assert!(find_archives(&fixtures.join("absent")).is_err());

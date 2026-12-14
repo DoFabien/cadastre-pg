@@ -9,7 +9,7 @@ Bibliothèque Rust de lecture du format EDIGEO (AFNOR NF Z 52000) tel que le pro
 - Restitue les attributs, les dates de création et de mise à jour (fichier QAL) et les relations entre objets (bâtiment ↔ parcelle, numéro de voie ↔ parcelle…).
 - Reconnaît les systèmes de coordonnées réellement utilisés : Lambert-93, CC42 à CC50, UTM d'outre-mer.
 
-La norme n'est pas suivie à la lettre : la référence est ce que la DGFiP produit réellement. La bibliothèque est testée sur des archives réelles de métropole et d'outre-mer (`tests/fixtures`).
+La norme n'est pas suivie à la lettre : la référence est ce que la DGFiP produit réellement. Par exemple, une archive livrée sans son fichier THF est lue avec l'encodage par défaut (`ParseResult::thf_missing`), puisque ses données sont complètes. La bibliothèque est testée sur des archives réelles de métropole et d'outre-mer (`tests/fixtures`).
 
 ## Usage
 

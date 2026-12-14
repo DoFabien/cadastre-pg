@@ -11,8 +11,11 @@ use crate::EdigeoError;
 /// Contenu extrait d'une archive EDIGEO
 #[derive(Debug, Default)]
 pub struct EdigeoArchive {
-    /// Fichier THF (métadonnées du lot)
-    pub thf: Vec<u8>,
+    /// Fichier THF (métadonnées du lot : encodage, année), `None` s'il est absent.
+    ///
+    /// La DGFiP livre quelques archives sans THF dont les données sont complètes :
+    /// elles se lisent avec l'encodage par défaut (ISO-8859-15).
+    pub thf: Option<Vec<u8>>,
 
     /// Fichier GEO (système de coordonnées)
     pub geo: Vec<u8>,
@@ -75,7 +78,7 @@ pub fn read(reader: impl Read) -> Result<EdigeoArchive, EdigeoError> {
     vec.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(EdigeoArchive {
-        thf: thf.ok_or_else(|| EdigeoError::MissingFile("THF".into()))?,
+        thf,
         geo: geo.ok_or_else(|| EdigeoError::MissingFile("GEO".into()))?,
         qal: qal.unwrap_or_default(),
         vec,
